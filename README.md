@@ -2,11 +2,25 @@
 
 Switch the Google account the Antigravity CLI (`agy`) signs in with, see every account's quota, and let an agy session switch itself to another account.
 
+<p align="center"><img src="assets/screenshot.png" width="452" alt="Agyx menu bar panel with two accounts and their quota"></p>
+
 Three parts, one Swift package:
 
 - **Agyx.app**: menu bar app. Lists accounts with quota bars, switches with a click, adds accounts, and keeps agy on the chosen account.
 - **`agyx` CLI**: the same from a terminal, plus a supervisor that can restart agy as another account on the same conversation.
 - **agy skill** (`skills/agyx`): lets you tell agy "switch to account b" inside a session.
+
+## Features
+
+- **Quota for every account at a glance.** Gemini and Claude/GPT, weekly and 5-hour windows, with the time until each one resets. The menu bar shows the lowest remaining quota of the account in use, in red below 20%.
+- **One-click switching.** Click an account (or `agyx use b`) and new agy sessions start as it. The plan (Ultra, Pro, Free) and the account in use are marked on each card.
+- **Stays on the account you chose.** Every running agy session writes its own account back to the keychain about once an hour; Agyx puts the chosen one back right away. Turn this off from the `⋯` menu.
+- **Switch from inside a session.** Start agy with `agyx start`, then tell the agent "switch to account b": it switches, waits for the reply to finish, and restarts agy on the same conversation.
+- **Picks up accounts you already use.** An account agy signs in with that Agyx does not know yet is saved automatically, without signing in again.
+- **Sign in with any browser.** Adding an account opens the default browser; copy the link to use another one, or cancel a sign-in you abandoned. `agyx add --no-browser` only prints the link.
+- **Private by default.** Email addresses are masked (`99*****71@gmail.com`) everywhere in the app, and tokens stay in the macOS keychain.
+- **Shareable.** Copy as Image puts a clean picture of the panel on the clipboard, light or dark.
+- **Native and small.** Swift and AppKit, Liquid Glass on macOS 26, a few MB, no Electron. Updates itself with Sparkle.
 
 ## Why
 
