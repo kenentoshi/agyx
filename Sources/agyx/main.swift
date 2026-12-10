@@ -1,0 +1,171 @@
+import AgyxCore
+import AppKit
+import Foundation
+
+let usageText = """
+agyx: switch the account agy signs in with
+
+Usage:
+  agyx add [--alias NAME] [--hint EMAIL] [--no-browser]
+                                 sign in a Google account in the browser and save it
+                                 (--no-browser: only print the link, to open it in any browser)
+  agyx import [--alias NAME]     save the account agy is signed in with right now
+  agyx ls                        list saved accounts (* = agy's current account)
+  agyx usage [ACCOUNT…] [--json] quota left for every account (or some)
+  agyx use ACCOUNT               make ACCOUNT agy's account for the next launch
+  agyx run ACCOUNT [AGY ARGS]    switch to ACCOUNT and start agy right away
+  agyx ACCOUNT [AGY ARGS]        same as run
+  agyx start [AGY ARGS]          start agy as the current account (alias agy to this)
+  agyx restart ACCOUNT [--delay S] [--force]
+                                 inside an agy session: switch and restart agy on
+                                 the same conversation (needs agy started by agyx)
+  agyx alias ACCOUNT NAME        set a short name for an account
+  agyx rm ACCOUNT                forget an account
+
+ACCOUNT is a number from 'agyx ls', an alias, an email, or a unique prefix.
+
+Running agy sessions keep their own account but write their refreshed token back to
+agy's keychain item about once an hour. The Agyx menu bar app puts the chosen
+account back when that happens; without it, prefer 'agyx ACCOUNT' over 'use'.
+
+"""
+
+struct Exit: Error { var code: Int32 }
+
+func fail(_ msg: String) -> Never {
+    FileHandle.standardError.write(Data("agyx: \(msg)\n".utf8))
+    exit(1)
+}
+
+func flagValue(_ args: inout [String], _ name: String) -> String? {
+    guard let i = args.firstIndex(of: name) else { return nil }
+    guard i + 1 < args.count else { fail("\(name) needs a value") }
+    let v = args[i + 1]
+    args.removeSubrange(i...i + 1)
+    return v
+}
+
+func cmdLs() throws {
+    let accs = try Store.accounts()
+    let cur = Store.slotEmail()
+    if accs.isEmpty {
+        print("no accounts yet; run `agyx add` or `agyx import`")
+        if let cur { print("agy is currently signed in as \(cur)") }
+        return
+    }
+    let w = accs.map(\.email.count).max() ?? 0
+    for (i, a) in accs.enumerated() {
+        let mark = a.email.caseInsensitiveCompare(cur ?? "") == .orderedSame ? "*" : " "
+        print("\(mark) \(i + 1)  \(a.email.padding(toLength: w, withPad: " ", startingAt: 0))  \(a.alias ?? "")")
+    }
+    if let cur, !accs.contains(where: { $0.email.caseInsensitiveCompare(cur) == .orderedSame }) {
+        print("agy is currently signed in as \(cur) (not saved; `agyx import` to add it)")
+    }
+}
+
+func cmdUsage(_ selectors: [String], json: Bool) async throws {
+    var accs = try Store.accounts()
+    if !selectors.isEmpty {
+        let all = accs
+        accs = try selectors.map { all[try Store.find($0, in: all)] }
+    }
+    guard !accs.isEmpty else { throw AgyxError.notFound("no accounts yet; run `agyx add` or `agyx import`") }
+    let spin = Spinner(message: "checking \(accs.count) account(s)…")
+    spin.start()
+    let results = await API.usage(for: accs.map(\.email))
+    spin.stop()
+    if json {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+        print(String(decoding: try enc.encode(results), as: UTF8.self))
+        return
+    }
+    print()
+    render(accounts: accs, results: results, current: Store.slotEmail(), p: Palette(on: colorEnabled(STDOUT_FILENO)))
+    print()
+}
+
+func cmdRun(_ selector: String, _ agyArgs: [String]) async throws -> Never {
+    let a = try Store.account(selector)
+    try await Store.switchTo(email: a.email)
+    FileHandle.standardError.write(Data("agyx: starting agy as \(a.email)\n".utf8))
+    await Supervisor.run(agyArgs: agyArgs)
+}
+
+func main() async {
+    var args = Array(CommandLine.arguments.dropFirst())
+    do {
+        guard let cmd = args.first else { return try cmdLs() }
+        args.removeFirst()
+        switch cmd {
+        case "-h", "--help", "help":
+            print(usageText, terminator: "")
+        case "-v", "--version", "version":
+            print("agyx \(AgyxVersion.string)")
+        case "add", "login":
+            let alias = flagValue(&args, "--alias")
+            let hint = flagValue(&args, "--hint")
+            let noBrowser = args.contains("--no-browser")
+            let (email, token) = try await OAuth.signIn(hint: hint) { url in
+                if noBrowser {
+                    FileHandle.standardError.write(Data("Open this link in the browser you want to sign in with:\n\(url.absoluteString)\nWaiting for sign-in (Ctrl-C to cancel)…\n".utf8))
+                } else {
+                    FileHandle.standardError.write(Data("Opening the default browser to sign in. To use another browser, open this link there:\n\(url.absoluteString)\nWaiting for sign-in (Ctrl-C to cancel)…\n".utf8))
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            try Store.saveToken(token, for: email)
+            try Store.upsert(email: email, alias: alias)
+            print("saved \(email)")
+        case "import":
+            let email = try Store.importSlot(alias: flagValue(&args, "--alias"))
+            print("saved \(email) (shares agy's refresh token: signing out inside agy may invalidate it; `agyx add` gets an independent one)")
+        case "ls", "list":
+            try cmdLs()
+        case "usage", "quota":
+            let json = args.contains("--json")
+            try await cmdUsage(args.filter { $0 != "--json" }, json: json)
+        case "use", "switch":
+            guard args.count == 1 else { fail("usage: agyx use ACCOUNT") }
+            let a = try Store.account(args[0])
+            try await Store.switchTo(email: a.email)
+            print("agy will start as \(a.email)")
+        case "run":
+            guard let sel = args.first else { fail("usage: agyx run ACCOUNT [AGY ARGS]") }
+            try await cmdRun(sel, Array(args.dropFirst()))
+        case "start":
+            await Supervisor.run(agyArgs: args)
+        case "restart":
+            let delay = flagValue(&args, "--delay").flatMap(Double.init)
+            let force = args.contains("--force")
+            args.removeAll { $0 == "--force" }
+            guard args.count == 1 else { fail("usage: agyx restart ACCOUNT [--delay SECONDS] [--force]") }
+            try await Supervisor.requestRestart(selector: args[0], delay: delay, force: force)
+        case "_refresh":
+            // Debug: force a token refresh (and client discovery) for an account.
+            guard args.count == 1 else { fail("usage: agyx _refresh ACCOUNT") }
+            let a = try Store.account(args[0])
+            var t = try Store.token(for: a.email)
+            t.expiry = Date(timeIntervalSince1970: 1)
+            try Store.saveToken(t, for: a.email)
+            let n = try await OAuth.freshToken(for: a.email)
+            print("refreshed \(a.email), expires \(n.expiry.map(RFC3339.format) ?? "?")")
+        case "alias":
+            guard args.count == 2 else { fail("usage: agyx alias ACCOUNT NAME") }
+            try Store.setAlias(args[1], for: try Store.account(args[0]).email)
+        case "rm", "remove":
+            guard args.count == 1 else { fail("usage: agyx rm ACCOUNT") }
+            let a = try Store.account(args[0])
+            try Store.remove(email: a.email)
+            print("removed \(a.email) (agy's own credential was not touched)")
+        default:
+            if cmd.hasPrefix("-") { fail("unknown flag \(cmd) (see agyx help)") }
+            _ = try Store.account(cmd)
+            try await cmdRun(cmd, args)
+        }
+    } catch {
+        fail("\(error)")
+    }
+}
+
+await main()
