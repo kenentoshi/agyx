@@ -1,0 +1,10 @@
+# Release signing secrets for .github/workflows/release.yml (pushed with `coffer push github`).
+[github]
+repo = "missuo/agyx"
+
+[github.secrets]
+MACOS_CERTIFICATE_P12      = { ref = "apple/NCFNX3LJ83/developer-id#p12", encode = "base64" }
+MACOS_CERTIFICATE_PASSWORD = "apple/NCFNX3LJ83/developer-id#password"
+NOTARY_APPLE_ID            = "apple/NCFNX3LJ83/notary#apple_id"
+NOTARY_PASSWORD            = "apple/NCFNX3LJ83/notary#app_password"
+NOTARY_TEAM_ID             = "apple/NCFNX3LJ83/notary#team_id"
