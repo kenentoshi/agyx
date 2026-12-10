@@ -188,6 +188,7 @@ enum Supervisor {
     /// Called from inside an agy session: switch the account and have the session's
     /// supervisor restart agy on the same conversation.
     static func requestRestart(selector: String, delay: Double?, force: Bool) async throws {
+        if ["next", "other"].contains(selector.lowercased()), try await askWhenAmbiguous() { return }
         let a = try Store.account(selector)
         let env = ProcessInfo.processInfo.environment
         let conversation = env["ANTIGRAVITY_CONVERSATION_ID"]
@@ -217,6 +218,45 @@ enum Supervisor {
         print("Switched to \(a.email). agy will restart \(when) and resume this conversation"
               + (conversation.map { " (\($0))" } ?? "")
               + ". Reply with one short line and do not call any more tools; work after that line is interrupted.")
+    }
+}
+
+extension Supervisor {
+    /// "Switch to another account" is only unambiguous with one other account. With
+    /// more, prints them with their quota for the agent to ask the user, and returns true.
+    static func askWhenAmbiguous() async throws -> Bool {
+        let accounts = try Store.accounts()
+        let current = Store.slotEmail()
+        let others = accounts.enumerated().filter {
+            $0.element.email.caseInsensitiveCompare(current ?? "") != .orderedSame
+        }
+        guard others.count > 1 else { return false }
+        let usage = await API.usage(for: others.map(\.element.email))
+        print("There is more than one other account. Do not pick one yourself: show the user this list and ask which account to switch to, then run `agyx restart ACCOUNT` with the number or alias they choose.")
+        if let current { print("agy uses \(current) now.") }
+        print("")
+        for ((i, a), u) in zip(others, usage) {
+            var line = "\(i + 1). \(a.email)"
+            if let alias = a.alias { line += " (\(alias))" }
+            if let tier = u.tier { line += ", \(tier)" }
+            print(line)
+            if let error = u.error {
+                print("   quota unknown: \(error)")
+                continue
+            }
+            for g in u.groups {
+                let parts = g.buckets.map { b -> String in
+                    let window = b.window == "weekly" ? "week" : b.window
+                    var s = "\(window) \(Int((b.remaining * 100).rounded()))%"
+                    if b.remaining < 1, let reset = b.resetTime.flatMap(RFC3339.parse) {
+                        s += " (resets in \(Durations.short(until: reset)))"
+                    }
+                    return s
+                }
+                print("   \(g.shortName): \(parts.joined(separator: ", "))")
+            }
+        }
+        return true
     }
 }
 

@@ -24,7 +24,15 @@ public enum Store {
     // MARK: accounts
 
     public static func accounts() throws -> [Account] {
-        guard let data = try? Data(contentsOf: indexURL) else { return [] }
+        let data: Data
+        do {
+            data = try Data(contentsOf: indexURL)
+        } catch let e as CocoaError where e.code == .fileReadNoSuchFile {
+            return []
+        } catch {
+            // Most often agy's terminal sandbox, which hides ~/.config from commands.
+            throw AgyxError.failed("cannot read \(indexURL.path) (blocked by a sandbox? inside agy, run agyx with BypassSandbox): \(error.localizedDescription)")
+        }
         return try JSONDecoder().decode([Account].self, from: data)
     }
 
@@ -49,6 +57,12 @@ public enum Store {
         let s = selector.lowercased()
         if let i = accounts.firstIndex(where: { $0.email.lowercased() == s || $0.alias?.lowercased() == s }) {
             return i
+        }
+        if s == "next" || s == "other" {
+            // The account after the one agy uses now, wrapping around.
+            let current = slotEmail()?.lowercased()
+            let i = accounts.firstIndex { $0.email.lowercased() == current } ?? -1
+            return (i + 1) % accounts.count
         }
         let hits = accounts.indices.filter {
             accounts[$0].email.lowercased().hasPrefix(s) || (accounts[$0].alias?.lowercased().hasPrefix(s) ?? false)

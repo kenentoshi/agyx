@@ -21,8 +21,10 @@ Usage:
                                  the same conversation (needs agy started by agyx)
   agyx alias ACCOUNT NAME        set a short name for an account
   agyx rm ACCOUNT                forget an account
+  agyx setup-agy                 let agy's agent run agyx outside its sandbox without asking
 
-ACCOUNT is a number from 'agyx ls', an alias, an email, or a unique prefix.
+ACCOUNT is a number from 'agyx ls', an alias, an email, a unique prefix, or 'next'
+(the account after the one agy uses now).
 
 Running agy sessions keep their own account but write their refreshed token back to
 agy's keychain item about once an hour. The Agyx menu bar app puts the chosen
@@ -100,6 +102,9 @@ func main() async {
         switch cmd {
         case "-h", "--help", "help":
             print(usageText, terminator: "")
+        case "setup-agy":
+            let added = try AgySettings.allowAgyx()
+            print(added.isEmpty ? "agy already allows agyx" : "added to \(AgySettings.url.path): \(added.joined(separator: ", "))")
         case "-v", "--version", "version":
             print("agyx \(AgyxVersion.string)")
         case "add", "login":

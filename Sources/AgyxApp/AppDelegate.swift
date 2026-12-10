@@ -57,6 +57,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Updater.shared.start()
         installSkill()
+        do {
+            let added = try AgySettings.allowAgyx()
+            if !added.isEmpty { NSLog("agyx: allowed \(added) in agy's settings") }
+        } catch {
+            NSLog("agyx: updating agy's settings failed: \(error)")
+        }
     }
 
     /// Makes the agy skill available (`~/.gemini/config/skills/agyx`, pointing into the
