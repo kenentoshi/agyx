@@ -108,15 +108,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Watches agy's keychain items and its unified-session marker (agy 1.5.30+).
     ///
-    /// - A new sign-in inside agy recreates an item (its creation time changes) or
-    ///   sets the unified marker: an account Agyx does not know is imported and becomes
-    ///   the chosen one. Unified-session sign-ins cannot be imported (agyx cannot refresh
-    ///   them); they are logged with the `agyx add --hint` command instead.
+    /// - A new sign-in inside agy recreates the item agy reads (its creation time
+    ///   changes) or sets the unified marker: an account Agyx does not know is imported
+    ///   and becomes the chosen one. Unified-session sign-ins cannot be imported (agyx
+    ///   cannot refresh them); they are logged with the `agyx add --hint` command instead.
     /// - A running agy session refreshing its token only rewrites the item: an unknown
     ///   account is imported (so its sign-in is captured) but the choice stays, and
     ///   the chosen account is put back so new sessions keep starting as it.
     /// - Changes to the item of the slot agy does not read (an older agy session
-    ///   refreshing the standard slot under the unified marker) are only noted.
+    ///   refreshing or recreating the standard slot under the unified marker) are only
+    ///   noted, and never make a change to the slot agy reads count as a sign-in.
     /// - A unified marker without its keychain item would make agy ask to sign in: the
     ///   chosen account is put back (which also removes the marker) by
     ///   `repairDanglingMarker`, checked on every poll, not only when the stamps change,

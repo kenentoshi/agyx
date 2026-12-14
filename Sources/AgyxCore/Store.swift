@@ -301,14 +301,19 @@ public enum Store {
             self.unified = unified
         }
 
-        /// A slot was (re)created or the unified marker appeared since `old`.
+        /// Whether agy signed in since `old` in the slot it reads now: the unified marker
+        /// appeared, or the item of the slot agy reads was (re)created. A new item in the
+        /// slot agy does not read (an older agy session signing in again in the standard
+        /// slot under the unified marker) does not count, even when the slot agy reads
+        /// was refreshed too.
         public func isNewSignIn(since old: SlotStamps?) -> Bool {
-            if let c = standard?.created, c != old?.standard?.created { return true }
             if unifiedSession {
                 if old?.unifiedSession != true { return true }
-                if let c = unified?.created, c != old?.unified?.created { return true }
+                guard let c = unified?.created else { return false }
+                return c != old?.unified?.created
             }
-            return false
+            guard let c = standard?.created else { return false }
+            return c != old?.standard?.created
         }
 
         /// Whether the item agy reads changed since `previous`, or agy moved to the
