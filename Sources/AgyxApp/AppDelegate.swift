@@ -115,6 +115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// - A running agy session refreshing its token only rewrites the item: an unknown
     ///   account is imported (so its sign-in is captured) but the choice stays, and
     ///   the chosen account is put back so new sessions keep starting as it.
+    /// - Changes to the item of the slot agy does not read (an older agy session
+    ///   refreshing the standard slot under the unified marker) are only noted.
     /// - A unified marker without its keychain item would make agy ask to sign in: the
     ///   chosen account is put back (which also removes the marker) by
     ///   `repairDanglingMarker`, checked on every poll, not only when the stamps change,
@@ -126,7 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(8))
             let stamp = await Task.detached { Store.slotStamps() }.value
-            if stamp != slotStamp { await slotChanged(to: stamp) }
+            if stamp.activeSlotChanged(from: slotStamp) {
+                await slotChanged(to: stamp)
+            } else {
+                slotStamp = stamp
+            }
             await repairDanglingMarker()
         }
     }

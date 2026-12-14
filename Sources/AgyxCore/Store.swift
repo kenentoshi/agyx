@@ -311,15 +311,24 @@ public enum Store {
             return false
         }
 
+        /// Whether the item agy reads changed since `previous`, or agy moved to the
+        /// other slot. A change to the item of the slot agy does not read (an older agy
+        /// session refreshing the standard slot under the unified marker) does not count.
+        public func activeSlotChanged(from previous: SlotStamps?) -> Bool {
+            guard let previous, previous.unifiedSession == unifiedSession else { return true }
+            return unifiedSession ? previous.unified != unified : previous.standard != standard
+        }
+
         /// The unified marker exists without its keychain item, as far as the stamps
         /// tell (a keychain error also reads as no item): worth probing with `slotState()`.
         public var suggestsDanglingMarker: Bool { unifiedSession && unified == nil }
 
         /// The creation time of the item agy reads in `state`, as these stamps saw it:
-        /// nil unless `state` is signed in and these stamps include that item. Signing
-        /// in again with the same account recreates the item and changes only this.
+        /// nil unless `state` is signed in, these stamps saw agy read the same slot
+        /// (the unified marker as `state` saw it) and include that item. Signing in
+        /// again with the same account recreates the item and changes only this.
         public func created(of state: SlotState) -> String? {
-            guard case .signedIn(_, let unified) = state else { return nil }
+            guard case .signedIn(_, let unified) = state, unified == unifiedSession else { return nil }
             return unified ? self.unified?.created : standard?.created
         }
     }

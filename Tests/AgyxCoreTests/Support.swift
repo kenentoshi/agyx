@@ -14,6 +14,7 @@ final class MemoryKeychain: SecretStore, @unchecked Sendable {
     private var items: [Key: Item] = [:]
     private var clock = 0
     private var faults: [Op: Set<Key>] = [:]
+    private var afterGet: [Key: @Sendable () -> Void] = [:]
     private(set) var mutations = 0
     /// Every set/delete attempted, failed ones included ("set s/a", "delete s/a").
     private var _attempts: [String] = []
@@ -29,17 +30,26 @@ final class MemoryKeychain: SecretStore, @unchecked Sendable {
         lock.withLock { faults = [:] }
     }
 
+    /// Runs `body` once, right after the next successful `get` of service/account has
+    /// read the item (outside the lock, so `body` may use this keychain): something
+    /// else writing between that read and whatever the caller reads next.
+    func afterNextGet(service: String, account: String, _ body: @escaping @Sendable () -> Void) {
+        lock.withLock { afterGet[Key(service: service, account: account)] = body }
+    }
+
     private func faulty(_ op: Op, _ k: Key) -> Bool { faults[op]?.contains(k) ?? false }
 
     func get(service: String, account: String) throws -> String {
-        try lock.withLock {
-            let k = Key(service: service, account: account)
+        let k = Key(service: service, account: account)
+        let (value, hook): (String, (@Sendable () -> Void)?) = try lock.withLock {
             if faulty(.get, k) { throw AgyxError.failed("injected: keychain read of \(service)/\(account) failed") }
             guard let i = items[k] else {
                 throw AgyxError.notFound("keychain item \(service)/\(account) not found")
             }
-            return i.value
+            return (i.value, afterGet.removeValue(forKey: k))
         }
+        hook?()
+        return value
     }
 
     func set(service: String, account: String, value: String) throws {
