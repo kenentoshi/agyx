@@ -8,43 +8,9 @@ import Foundation
 /// the session sees AGYX_SUPERVISOR and can ask for a restart (`agyx restart`): it
 /// writes a request file and sends SIGUSR1. The supervisor waits a moment so the
 /// agent can finish its reply, stops agy, switches the account and starts agy again
-/// on the same conversation.
+/// on the same conversation. `agyx restart --pid/--terminal` does the same from
+/// outside the session, using what the supervisor records in `RunInfo`.
 enum Supervisor {
-    static let envKey = "AGYX_SUPERVISOR"
-
-    struct RunInfo: Codable {
-        var pid: Int32
-        var child: Int32
-        var email: String?
-        var cwd: String
-    }
-
-    struct Request: Codable {
-        var email: String
-        var conversation: String?
-        /// Fixed wait before stopping agy. Nil: wait until agy finishes its reply.
-        var delay: Double?
-    }
-
-    static var logDir: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/log")
-    }
-
-    /// agy names its log cli-YYYYMMDD_HHMMSS.log after its start time; pick the first
-    /// one created at or after the child started.
-    static func logFile(startedAt: Date) -> URL? {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "'cli-'yyyyMMdd_HHmmss'.log'"
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: logDir.path)) ?? []
-        let hits = names.compactMap { n -> (Date, String)? in
-            guard let d = f.date(from: n), d >= startedAt.addingTimeInterval(-1),
-                  d <= startedAt.addingTimeInterval(30) else { return nil }
-            return (d, n)
-        }
-        return hits.min { $0.0 < $1.0 }.map { logDir.appendingPathComponent($0.1) }
-    }
-
     static func fileSize(_ url: URL) -> UInt64 {
         ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.uint64Value ?? 0
     }
@@ -70,27 +36,6 @@ enum Supervisor {
         }
     }
 
-    static var runDir: URL { Store.configDir.appendingPathComponent("run") }
-    static func infoURL(_ pid: Int32) -> URL { runDir.appendingPathComponent("\(pid).json") }
-    static func requestURL(_ pid: Int32) -> URL { runDir.appendingPathComponent("\(pid).restart.json") }
-
-    /// Flags that would make a restarted agy open a different conversation or
-    /// replay an initial prompt.
-    static func stripSessionFlags(_ args: [String]) -> [String] {
-        let withValue: Set<String> = ["-r", "--conversation", "--resume", "-i", "--prompt-interactive", "--project"]
-        let bare: Set<String> = ["-c", "--continue", "--new-project"]
-        var out: [String] = []
-        var skip = false
-        for a in args {
-            if skip { skip = false; continue }
-            if bare.contains(a) { continue }
-            if withValue.contains(a) { skip = true; continue }
-            if withValue.contains(where: { a.hasPrefix($0 + "=") }) { continue }
-            out.append(a)
-        }
-        return out
-    }
-
     static func warn(_ msg: String) {
         FileHandle.standardError.write(Data("agyx: \(msg)\n".utf8))
     }
@@ -99,8 +44,8 @@ enum Supervisor {
         let bin: String
         do { bin = try Agy.path() } catch { fail("\(error)") }
         let me = getpid()
-        try? FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
-        try? FileManager.default.removeItem(at: requestURL(me))
+        try? FileManager.default.createDirectory(at: Sessions.runDir, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: Sessions.requestURL(me))
 
         // The terminal delivers Ctrl-C and Ctrl-\ to the whole foreground group; only agy should act on them.
         signal(SIGINT, SIG_IGN)
@@ -113,19 +58,24 @@ enum Supervisor {
         let state = ChildState()
         let usr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .global())
         usr1.setEventHandler {
-            guard let data = try? Data(contentsOf: requestURL(me)),
-                  let req = try? JSONDecoder().decode(Request.self, from: data) else { return }
-            let pid = state.pid
-            guard pid > 0 else { return }
-            let log = logFile(startedAt: state.startedAt)
+            guard let req = Sessions.readRequest(for: me), let info = state.info else { return }
+            let pid = info.child
+            // Only a wait for the reply needs agy's log (the agent's own restart).
+            let log = req.delay == nil
+                ? ConversationResolver.logFile(for: info, in: Sessions.logDir, processes: Sessions.processes) : nil
             let offset = log.map(fileSize) ?? 0
             DispatchQueue.global().async {
-                if let d = req.delay {
-                    Thread.sleep(forTimeInterval: max(0, d))
-                } else {
-                    waitForReply(log: log, offset: offset, timeout: 90)
+                switch req.delay {
+                case nil: waitForReply(log: log, offset: offset, timeout: 90)
+                case let d? where d > 0: Thread.sleep(forTimeInterval: d)
+                default: break  // --now: stop agy right away.
                 }
                 guard state.pid == pid else { return }
+                // A request without a conversation takes the one agy is on, read while
+                // agy still holds its log open.
+                if req.conversation?.isEmpty ?? true {
+                    state.note(conversation: ConversationResolver.resolve(info), of: pid)
+                }
                 kill(pid, SIGTERM)
                 DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
                     if state.pid == pid { kill(pid, SIGKILL) }
@@ -161,7 +111,10 @@ enum Supervisor {
 
         var args = initial
         var env = ProcessInfo.processInfo.environment
-        env[envKey] = String(me)
+        let terminal = env[Sessions.terminalEnvKey].flatMap { $0.isEmpty ? nil : $0 }
+        let cwd = FileManager.default.currentDirectoryPath
+        var conversation = Sessions.conversationArgument(initial)
+        env[Sessions.supervisorEnvKey] = String(me)
         let envp = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
 
         while true {
@@ -182,23 +135,22 @@ enum Supervisor {
             posix_spawnattr_destroy(&attr)
             argv.forEach { free($0) }
             guard rc == 0 else { fail("start agy: \(String(cString: strerror(rc)))") }
-            state.startedAt = Date()
-            state.pid = pid
 
-            let info = RunInfo(pid: me, child: pid, email: email, cwd: FileManager.default.currentDirectoryPath)
-            try? JSONEncoder().encode(info).write(to: infoURL(me), options: .atomic)
+            let info = RunInfo(pid: me, child: pid, email: email, cwd: cwd, hcTerminalId: terminal,
+                               startedAt: Date(), conversation: conversation)
+            state.info = info
+            try? Sessions.write(info)
 
             var status: Int32 = 0
             while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-            state.pid = 0
+            let noted = state.childEnded()
 
-            guard let data = try? Data(contentsOf: requestURL(me)),
-                  let req = try? JSONDecoder().decode(Request.self, from: data) else {
-                try? FileManager.default.removeItem(at: infoURL(me))
+            guard let req = Sessions.readRequest(for: me) else {
+                try? FileManager.default.removeItem(at: Sessions.infoURL(me))
                 let code = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
                 exit(code)
             }
-            try? FileManager.default.removeItem(at: requestURL(me))
+            try? FileManager.default.removeItem(at: Sessions.requestURL(me))
 
             // agy was stopped from outside; put the terminal back before starting it again.
             if haveTTY { tcsetattr(STDIN_FILENO, TCSANOW, &saved) }
@@ -208,45 +160,59 @@ enum Supervisor {
             } catch {
                 FileHandle.standardError.write(Data("agyx: switching to \(req.email) failed: \(error)\n".utf8))
             }
-            args = stripSessionFlags(args)
-            if let c = req.conversation, !c.isEmpty { args.append("--conversation=\(c)") }
+            // The request's conversation; else the one agy was on when it was stopped
+            // (noted then), or failing that the last one its log shows.
+            conversation = req.conversation.flatMap { $0.isEmpty ? nil : $0 }
+                ?? noted.conversation ?? noted.info.flatMap { ConversationResolver.resolve($0) }
+            args = Sessions.restartArguments(args, conversation: conversation)
             FileHandle.standardError.write(Data("agyx: restarting agy as \(req.email)…\n".utf8))
         }
     }
 
-    /// Called from inside an agy session: switch the account and have the session's
-    /// supervisor restart agy on the same conversation.
-    static func requestRestart(selector: String, delay: Double?, force: Bool) async throws {
-        if ["next", "other"].contains(selector.lowercased()), try await askWhenAmbiguous() { return }
-        let a = try Store.account(selector)
-        let env = ProcessInfo.processInfo.environment
-        let conversation = env["ANTIGRAVITY_CONVERSATION_ID"]
-
-        guard let sup = env[envKey].flatMap(Int32.init), kill(sup, 0) == 0,
-              let infoData = try? Data(contentsOf: infoURL(sup)),
-              let info = try? JSONDecoder().decode(RunInfo.self, from: infoData) else {
-            if let w = try await Store.switchTo(email: a.email).warning { warn(w) }
-            var msg = "Switched agy's account to \(a.email) for new sessions. This session was not started through agyx, so it cannot restart itself."
-            if let conversation {
-                msg += " To continue this conversation as \(a.email): exit agy, then run `agy --conversation=\(conversation)`."
+    /// `agyx restart`: switch the account and have an `agyx start` session's supervisor
+    /// restart agy on the same conversation. Without --pid/--terminal, the session is
+    /// the one this command runs in (the agent's own restart).
+    static func requestRestart(_ o: Restart.Options) async throws {
+        let own = o.target == nil
+        if own, !o.json, ["next", "other"].contains(o.selector.lowercased()), try await askWhenAmbiguous() { return }
+        let outcome = try await Restart.perform(o, environment: ProcessInfo.processInfo.environment)
+        if o.json {
+            print(try JSONOutput.string(outcome))
+            return
+        }
+        if let w = outcome.warning { warn(w) }
+        let email = outcome.email
+        let session = outcome.pid.map { pid in
+            (outcome.hcTerminalId.map { "terminal \($0) (pid \(pid))" } ?? "pid \(pid)")
+        } ?? "this session"
+        switch outcome.status {
+        case .switchedOnly:
+            var msg = "Switched agy's account to \(email) for new sessions. This session was not started through agyx, so it cannot restart itself."
+            if let c = outcome.conversationId {
+                msg += " To continue this conversation as \(email): exit agy, then run `agy --conversation=\(c)`."
             }
             msg += " Tip: start agy with `agyx start` (or alias agy to it) to get automatic restarts."
             print(msg)
-            return
+        case .alreadyRunning:
+            print(own ? "This session already runs as \(email); nothing to do."
+                      : "The session in \(session) already runs as \(email); nothing to do (--force restarts it anyway).")
+        case .requested where own:
+            print("Switched to \(email). agy will restart \(when(outcome.timing, afterReply: "as soon as you finish this reply"))"
+                  + " and resume this conversation" + (outcome.conversationId.map { " (\($0))" } ?? "")
+                  + ". Reply with one short line and do not call any more tools; work after that line is interrupted.")
+        case .requested:
+            let resume = outcome.conversationId.map { "resuming conversation \($0)" }
+                ?? "on a new conversation (none to resume was found)"
+            print("Switched to \(email). agy in \(session) restarts \(when(outcome.timing, afterReply: "after its current reply")), \(resume).")
         }
-        if !force, let cur = info.email, cur.caseInsensitiveCompare(a.email) == .orderedSame {
-            print("This session already runs as \(a.email); nothing to do.")
-            return
+    }
+
+    static func when(_ timing: Restart.Timing, afterReply: String) -> String {
+        switch timing {
+        case .afterReply: return afterReply
+        case .after(let s) where s <= 0: return "right away"
+        case .after(let s): return "in about \(Int(s.rounded())) seconds"
         }
-        // Switch now as well, so the account is in place even if the restart is interrupted.
-        if let w = try await Store.switchTo(email: a.email).warning { warn(w) }
-        let req = Request(email: a.email, conversation: conversation, delay: delay)
-        try JSONEncoder().encode(req).write(to: requestURL(sup), options: .atomic)
-        guard kill(sup, SIGUSR1) == 0 else { throw AgyxError.failed("could not signal the agyx supervisor (pid \(sup))") }
-        let when = delay.map { "in about \(Int($0.rounded())) seconds" } ?? "as soon as you finish this reply"
-        print("Switched to \(a.email). agy will restart \(when) and resume this conversation"
-              + (conversation.map { " (\($0))" } ?? "")
-              + ". Reply with one short line and do not call any more tools; work after that line is interrupted.")
     }
 }
 
@@ -289,16 +255,30 @@ extension Supervisor {
     }
 }
 
+/// The agy process the supervisor runs now, shared with the SIGUSR1 handler.
 final class ChildState: @unchecked Sendable {
     private let lock = NSLock()
-    private var _pid: pid_t = 0
-    private var _startedAt = Date()
-    var startedAt: Date {
-        get { lock.withLock { _startedAt } }
-        set { lock.withLock { _startedAt = newValue } }
+    private var _info: RunInfo?
+    private var noted: String?
+
+    /// The running agy's record; nil between two agy processes.
+    var info: RunInfo? {
+        get { lock.withLock { _info } }
+        set { lock.withLock { _info = newValue; noted = nil } }
     }
-    var pid: pid_t {
-        get { lock.withLock { _pid } }
-        set { lock.withLock { _pid = newValue } }
+
+    var pid: pid_t { info?.child ?? 0 }
+
+    /// Remembers the conversation agy `child` was on as it is being stopped.
+    func note(conversation: String?, of child: pid_t) {
+        lock.withLock { if _info?.child == child { noted = conversation } }
+    }
+
+    /// Forgets the agy that ended; returns its record and the conversation noted for it.
+    func childEnded() -> (info: RunInfo?, conversation: String?) {
+        lock.withLock {
+            defer { _info = nil; noted = nil }
+            return (_info, noted)
+        }
     }
 }

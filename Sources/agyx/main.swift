@@ -10,21 +10,28 @@ Usage:
                                  sign in a Google account in the browser and save it
                                  (--no-browser: only print the link, to open it in any browser)
   agyx import [--alias NAME]     save the account agy is signed in with right now
-  agyx ls                        list saved accounts (* = agy's current account)
+  agyx ls [--json]               list saved accounts (* = agy's current account)
   agyx usage [ACCOUNT…] [--json] quota left for every account (or some)
   agyx use ACCOUNT               make ACCOUNT agy's account for the next launch
   agyx run ACCOUNT [AGY ARGS]    switch to ACCOUNT and start agy right away
   agyx ACCOUNT [AGY ARGS]        same as run
   agyx start [AGY ARGS]          start agy as the current account (alias agy to this)
-  agyx restart ACCOUNT [--delay S] [--force]
+  agyx ps [--json]               running agy sessions started by agyx start: pid,
+                                 Herdr terminal, account and current conversation
+  agyx restart ACCOUNT [--delay S | --now] [--force] [--json]
                                  inside an agy session: switch and restart agy on
                                  the same conversation (needs agy started by agyx)
+  agyx restart ACCOUNT --terminal ID | --pid PID [--now] [--force] [--json]
+                                 from outside: do the same for the session in that
+                                 Herdr terminal (HC_TERMINAL_ID) or supervisor pid
+                                 (see 'agyx ps'); --now restarts without waiting
   agyx alias ACCOUNT NAME        set a short name for an account
   agyx rm ACCOUNT                forget an account
   agyx setup-agy                 let agy's agent run agyx outside its sandbox without asking
 
-ACCOUNT is a number from 'agyx ls', an alias, an email, a unique prefix, or 'next'
-(the account after the one agy uses now).
+ACCOUNT is a number from 'agyx ls', an alias, an email, a unique prefix, 'next'
+(the account after the one agy uses now), or, for restart, 'best' (the other
+account with the most 5-hour, then weekly, quota left; never one that is used up).
 
 Running agy sessions keep their own account but write their refreshed token back to
 agy's keychain item about once an hour. The Agyx menu bar app puts the chosen
@@ -62,6 +69,29 @@ func cmdLs() throws {
     }
     if let cur, !accs.contains(where: { $0.email.caseInsensitiveCompare(cur) == .orderedSame }) {
         print("agy is currently signed in as \(cur) (not saved; `agyx import` to add it)")
+    }
+}
+
+func cmdPs(json: Bool) throws {
+    let sessions = Sessions.list()
+    if json {
+        print(try JSONOutput.string(sessions))
+        return
+    }
+    guard !sessions.isEmpty else {
+        print("no agy sessions started by `agyx start` are running")
+        return
+    }
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let rows = [["PID", "TERMINAL", "ACCOUNT", "CONVERSATION", "CWD"]] + sessions.map { s in
+        let account = s.email.map { e in s.alias.map { "\(e) (\($0))" } ?? e } ?? "-"
+        let cwd = s.cwd == home || s.cwd.hasPrefix(home + "/") ? "~" + s.cwd.dropFirst(home.count) : s.cwd
+        return [String(s.pid), s.hcTerminalId ?? "-", account, s.conversationId ?? "-", cwd]
+    }
+    let widths = (0..<5).map { c in rows.map { $0[c].count }.max() ?? 0 }
+    for r in rows {
+        let line = r.enumerated().map { c, v in c == r.count - 1 ? v : pad(v, widths[c]) }.joined(separator: "  ")
+        print(line)
     }
 }
 
@@ -126,7 +156,13 @@ func main() async {
             let email = try Store.importSlot(alias: flagValue(&args, "--alias"))
             print("saved \(email) (shares agy's refresh token: signing out inside agy may invalidate it; `agyx add` gets an independent one)")
         case "ls", "list":
-            try cmdLs()
+            let json = args.contains("--json")
+            guard args.allSatisfy({ $0 == "--json" }) else { fail("usage: agyx ls [--json]") }
+            if json {
+                print(try JSONOutput.string(AccountListing(accounts: try Store.accounts(), current: Store.slotEmail())))
+            } else {
+                try cmdLs()
+            }
         case "usage", "quota":
             let json = args.contains("--json")
             try await cmdUsage(args.filter { $0 != "--json" }, json: json)
@@ -142,11 +178,11 @@ func main() async {
         case "start":
             await Supervisor.run(agyArgs: args)
         case "restart":
-            let delay = flagValue(&args, "--delay").flatMap(Double.init)
-            let force = args.contains("--force")
-            args.removeAll { $0 == "--force" }
-            guard args.count == 1 else { fail("usage: agyx restart ACCOUNT [--delay SECONDS] [--force]") }
-            try await Supervisor.requestRestart(selector: args[0], delay: delay, force: force)
+            try await Supervisor.requestRestart(try Restart.Options.parse(args))
+        case "ps":
+            let json = args.contains("--json")
+            guard args.allSatisfy({ $0 == "--json" }) else { fail("usage: agyx ps [--json]") }
+            try cmdPs(json: json)
         case "_refresh":
             // Debug: force a token refresh (and client discovery) for an account.
             guard args.count == 1 else { fail("usage: agyx _refresh ACCOUNT") }

@@ -5,6 +5,29 @@ update dialog and in the GitHub release. This project follows [Semantic Versioni
 
 ## [Unreleased]
 
+### Added
+- `agyx ps [--json]` lists the running agy sessions started by `agyx start`: supervisor pid, Herdr terminal
+  (`HC_TERMINAL_ID`), account and alias, the conversation agy is on, working directory and start time. The
+  conversation comes from agy's own log, found through the log file that agy process holds open for writing (so
+  sessions started in the same second are told apart), else by its start time, else the conversation it was started
+  on. Records of sessions that are gone are removed; ones that cannot be checked are left alone.
+- `agyx restart ACCOUNT --terminal ID` (or `--pid PID`) switches another session from outside it, for example after
+  it ran out of quota, and restarts its agy on that session's own conversation. A terminal running more than one
+  agyx session, or `--pid` and `--terminal` naming different ones, is an error.
+- `agyx restart --now` restarts agy right away instead of waiting for the reply; `--json` prints the result.
+- `agyx restart best` picks the other account with the most quota left: highest lowest 5-hour bucket, then weekly,
+  then lowest bucket, ties in `agyx ls` order. Accounts whose quota cannot be read or that are used up are never
+  picked; with none left it fails and says why for each account. An alias named `best` keeps its meaning.
+- `agyx ls --json`.
+
+### Changed
+- `agyx start` records the Herdr terminal, start time and conversation of every agy it starts. A restart request
+  without a conversation now resumes the one agy is on (read from its log before agy is stopped) instead of
+  starting a new one, and waiting for the reply watches the log agy holds open.
+- `agyx restart` rejects an invalid `--delay`, unknown flags and `--now` together with `--delay`. `next` is the
+  other account of the session being restarted; with several, `--terminal`, `--pid` and `--json` fail instead of
+  listing them for the agent.
+
 ### Fixed
 - Works with agy 1.5.30's unified session. While `~/.gemini/antigravity-unified-session` exists, agy reads only
   its `gemini`/`antigravity-unified` keychain item and ignored the account Agyx switched to. Switching now removes

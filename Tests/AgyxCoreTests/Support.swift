@@ -103,6 +103,8 @@ final class MemoryKeychain: SecretStore, @unchecked Sendable {
 struct Sandbox: Sendable {
     let root: URL
     let keychain = MemoryKeychain()
+    /// Stands in for every other process: nothing real is looked at or signalled.
+    let processes = FakeProcesses()
     var gemini: URL { root.appendingPathComponent("gemini") }
     var config: URL { root.appendingPathComponent("config") }
 
@@ -119,6 +121,7 @@ struct Sandbox: Sendable {
         Store.geminiDirOverride = sb.gemini
         Store.configDirOverride = sb.config
         Store.freshTokenOverride = nil
+        Sessions.processes = sb.processes
         let result: Result<Void, any Error>
         do {
             try FileManager.default.createDirectory(at: sb.gemini, withIntermediateDirectories: true)
@@ -132,6 +135,7 @@ struct Sandbox: Sendable {
         Store.geminiDirOverride = nil
         Store.configDirOverride = nil
         Store.freshTokenOverride = nil
+        Sessions.processes = SystemProcesses()
         sb.removeRoot()
         await SandboxLock.shared.release()
         try result.get()
@@ -243,6 +247,47 @@ actor SandboxLock {
             held = false
         } else {
             waiters.removeFirst().resume()
+        }
+    }
+}
+
+/// Made-up processes: who is alive, when they started, the files they hold open, and
+/// a log of the signals sent. A pid nobody set up is gone; its files cannot be read.
+final class FakeProcesses: ProcessProbe, @unchecked Sendable {
+    struct Sent: Equatable { var signal: Int32; var pid: Int32 }
+
+    private let lock = NSLock()
+    private var states: [Int32: Liveness] = [:]
+    private var starts: [Int32: Date] = [:]
+    private var files: [Int32: [OpenFile]] = [:]
+    private var refuse = false
+    private var _sent: [Sent] = []
+    var sent: [Sent] { lock.withLock { _sent } }
+
+    func set(_ pid: Int32, _ state: Liveness, started: Date? = nil) {
+        lock.withLock {
+            states[pid] = state
+            starts[pid] = started
+        }
+    }
+
+    func setOpenFiles(_ pid: Int32, _ open: [OpenFile]?) {
+        lock.withLock { files[pid] = open }
+    }
+
+    /// From now on every signal fails, like kill(2) returning EPERM.
+    func refuseSignals() {
+        lock.withLock { refuse = true }
+    }
+
+    func liveness(of pid: Int32) -> Liveness { lock.withLock { states[pid] ?? .gone } }
+    func startTime(of pid: Int32) -> Date? { lock.withLock { starts[pid] } }
+    func openFiles(of pid: Int32) -> [OpenFile]? { lock.withLock { files[pid] } }
+
+    func send(_ signal: Int32, to pid: Int32) throws {
+        try lock.withLock {
+            _sent.append(Sent(signal: signal, pid: pid))
+            if refuse || states[pid] != .alive { throw AgyxError.failed("injected: kill(\(pid), \(signal)) failed") }
         }
     }
 }
