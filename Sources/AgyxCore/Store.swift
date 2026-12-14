@@ -146,8 +146,47 @@ public enum Store {
     }
 
     public static func setPinned(_ email: String) throws {
-        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
-        try Data((email + "\n").utf8).write(to: pinURL, options: .atomic)
+        let pin = try PendingPin.prepare(email)
+        defer { pin.discard() }
+        try pin.commit()
+    }
+
+    /// A choice of account written beside the pin, then moved over it in one step
+    /// (rename(2)). A switch prepares it before touching agy's slot, so a config
+    /// directory that cannot be written fails the switch while nothing has changed.
+    struct PendingPin {
+        /// The temporary file.
+        let url: URL
+
+        /// Writes `email` to a new temporary file in the config directory and flushes
+        /// it to disk. Throws, leaving no file behind, when that is not possible.
+        static func prepare(_ email: String) throws -> PendingPin {
+            let pin = PendingPin(url: Store.configDir.appendingPathComponent(".pin-\(UUID().uuidString).tmp"))
+            do {
+                try FileManager.default.createDirectory(at: Store.configDir, withIntermediateDirectories: true)
+                try Data((email + "\n").utf8).write(to: pin.url, options: .withoutOverwriting)
+                let h = try FileHandle(forWritingTo: pin.url)
+                defer { try? h.close() }
+                try h.synchronize()
+            } catch {
+                pin.discard()
+                throw AgyxError.failed("cannot save the chosen account in \(Store.configDir.path): \(error.localizedDescription)")
+            }
+            return pin
+        }
+
+        /// Replaces the pin with the prepared choice, all or nothing.
+        func commit() throws {
+            guard rename(url.path, Store.pinURL.path) == 0 else {
+                let code = errno
+                throw AgyxError.failed("cannot replace \(Store.pinURL.path): \(String(cString: strerror(code)))")
+            }
+        }
+
+        /// Removes the temporary file if it is still there (not committed).
+        func discard() {
+            try? Store.removeIfPresent(url)
+        }
     }
 
     // MARK: tokens
@@ -275,6 +314,14 @@ public enum Store {
         /// The unified marker exists without its keychain item, as far as the stamps
         /// tell (a keychain error also reads as no item): worth probing with `slotState()`.
         public var suggestsDanglingMarker: Bool { unifiedSession && unified == nil }
+
+        /// The creation time of the item agy reads in `state`, as these stamps saw it:
+        /// nil unless `state` is signed in and these stamps include that item. Signing
+        /// in again with the same account recreates the item and changes only this.
+        public func created(of state: SlotState) -> String? {
+            guard case .signedIn(_, let unified) = state else { return nil }
+            return unified ? self.unified?.created : standard?.created
+        }
     }
 
     public static func slotStamps() -> SlotStamps {
@@ -297,13 +344,13 @@ public enum Store {
         do {
             try keychain.delete(service: agyService, account: agyUnifiedAccount)
         } catch {
-            leftovers.append("keychain item \(agyService)/\(agyUnifiedAccount): \(error)")
+            leftovers.append("could not remove agy's old unified-session keychain item \(agyService)/\(agyUnifiedAccount): \(error)")
         }
         for url in [agyUnifiedFileURL, agyLegacyFileURL] {
             do {
                 try removeIfPresent(url)
             } catch {
-                leftovers.append("\(url.path): \(error.localizedDescription)")
+                leftovers.append("could not remove agy's old unified-session file \(url.path): \(error.localizedDescription)")
             }
         }
         return leftovers
@@ -312,8 +359,7 @@ public enum Store {
     /// What to tell the user about leftovers from `clearUnifiedSlot`, if any.
     public static func leftoverWarning(_ leftovers: [String]) -> String? {
         guard !leftovers.isEmpty else { return nil }
-        return "agy no longer uses its old unified session, but some of it could not be removed: "
-            + leftovers.joined(separator: "; ")
+        return "agy no longer uses its old unified session, but " + leftovers.joined(separator: "; ")
     }
 
     static func removeIfPresent(_ url: URL) throws {
@@ -329,8 +375,9 @@ public enum Store {
     /// A switch that took effect: agy starts as `email`.
     public struct SwitchOutcome: Equatable, Sendable {
         public var email: String
-        /// Pieces of agy's old unified session that could not be removed after agy
-        /// had already moved to `email` (see `clearUnifiedSlot`).
+        /// What failed after agy had already moved to `email`: pieces of agy's old
+        /// unified session that could not be removed (see `clearUnifiedSlot`), then
+        /// the choice of `email` when it could not be saved (see `commitSwitch`).
         public var leftovers: [String]
 
         public init(email: String, leftovers: [String] = []) {
@@ -339,7 +386,10 @@ public enum Store {
         }
 
         /// What to tell the user about `leftovers`, if anything.
-        public var warning: String? { Store.leftoverWarning(leftovers) }
+        public var warning: String? {
+            guard !leftovers.isEmpty else { return nil }
+            return "agy now starts as \(email), but " + leftovers.joined(separator: "; ")
+        }
     }
 
     /// Writes the standard slot, then clears the unified one, so agy (1.5.30+
@@ -380,9 +430,10 @@ public enum Store {
     /// Makes `email` agy's account for its next launch and remembers the choice (a
     /// switch the user asked for: it overrides whatever agy uses now).
     ///
-    /// Throws when agy would not start as `email`; the choice then stays as it was.
-    /// Once agy does start as `email`, the choice follows even when leftovers of the
-    /// old unified session could not be removed (see `SwitchOutcome.warning`).
+    /// Throws when agy would not start as `email`, or the choice cannot be saved (checked
+    /// before agy is touched); the choice then stays as it was. Once agy does start as
+    /// `email`, the switch stands: leftovers of the old unified session, and a choice
+    /// that could still not be saved, come back in `SwitchOutcome.warning`.
     public static func switchTo(email: String) async throws -> SwitchOutcome {
         try commitSwitch(email: email, token: try await refreshedToken(for: email))
     }
@@ -393,9 +444,23 @@ public enum Store {
     }
 
     /// Writes the slot and the choice together, so they never point at different accounts.
+    ///
+    /// The choice is written beside the pin first: when that fails, so does the switch,
+    /// before agy's slot is touched. Once agy starts as `email` the switch stands, so a
+    /// failure to move the choice over the pin is returned as a leftover, after those
+    /// of `writeSlot`, unless the pin already names `email`.
     static func commitSwitch(email: String, token: OAuthToken) throws -> SwitchOutcome {
-        let outcome = try writeSlot(email: email, token: token)
-        try setPinned(email)
+        let pin = try PendingPin.prepare(email)
+        defer { pin.discard() }
+        var outcome = try writeSlot(email: email, token: token)
+        do {
+            try pin.commit()
+        } catch {
+            let still = pinned()
+            if still != email {
+                outcome.leftovers.append("could not save \(email) as the chosen account (agyx still has \(still ?? "no account") chosen): \(error)")
+            }
+        }
         return outcome
     }
 
@@ -408,8 +473,16 @@ public enum Store {
     }
 
     /// Whether agy's slot and the choice are still as they were seen before a repair.
-    static func isUnchanged(slot observed: SlotState, pin pinWas: String?) -> Bool {
-        slotState() == observed && pinned() == pinWas
+    ///
+    /// With `created` (the creation time of the item agy read, taken before `observed`
+    /// was read), that item must also still be the same one: signing in again with the
+    /// same account recreates it without changing what `slotState()` reads. Here the
+    /// stamp is read after the slot, so a sign-in that completes between the two reads
+    /// shows either way; a stamp that cannot be read counts as changed.
+    static func isUnchanged(slot observed: SlotState, created: String?, pin pinWas: String?) -> Bool {
+        guard slotState() == observed, pinned() == pinWas else { return false }
+        guard let created else { return true }
+        return slotStamps().created(of: observed) == created
     }
 
     /// How an automatic restore of the chosen account ended.
@@ -425,22 +498,39 @@ public enum Store {
 
     /// Puts the chosen account `pin` back without overriding anything newer: after the
     /// token refresh (which may take a while) and before writing anything, it checks
-    /// that agy's slot still reads as `observed` and the choice is still `pinWas`,
-    /// and otherwise gives up. A failed refresh is only reported as `.failed` while
-    /// nothing changed either.
-    public static func restorePinnedIfUnchanged(_ pin: String, observed: SlotState, pinWas: String?) async -> RestoreOutcome {
+    /// that agy's slot still reads as `observed`, the item it was read from is still
+    /// the one created at `observedCreated` (when given), and the choice is still
+    /// `pinWas`, and otherwise gives up. A failed refresh is only reported as `.failed`
+    /// while nothing changed either.
+    ///
+    /// `observedCreated` must be read before `observed` (see `isUnchanged`). It may only
+    /// be nil when `observed` is not signed in: a sign-in then changes `observed` itself.
+    public static func restorePinnedIfUnchanged(_ pin: String, observed: SlotState, observedCreated: String?,
+                                                pinWas: String?) async -> RestoreOutcome {
         let token: OAuthToken
         do {
             token = try await refreshedToken(for: pin)
         } catch {
-            return isUnchanged(slot: observed, pin: pinWas) ? .failed("\(error)") : .superseded
+            return isUnchanged(slot: observed, created: observedCreated, pin: pinWas) ? .failed("\(error)") : .superseded
         }
-        guard isUnchanged(slot: observed, pin: pinWas) else { return .superseded }
+        guard isUnchanged(slot: observed, created: observedCreated, pin: pinWas) else { return .superseded }
         do {
             return .restored(try commitSwitch(email: pin, token: token))
         } catch {
             return .failed("\(error)")
         }
+    }
+
+    /// For the menu bar, after a running agy session refreshed another account's token
+    /// into agy's slot: puts the chosen account `pin` (the choice as read now) back,
+    /// unless agy signs in again meanwhile, even as the account it uses now.
+    ///
+    /// `stamps` must be read before `observed`. When they lack the item `observed` was
+    /// read from (it appeared in between, or its stamps could not be read), nothing
+    /// shows that agy did not just sign in, so the slot is left alone (`.superseded`).
+    public static func restorePinnedAfterDrift(_ pin: String, observed: SlotState, stamps: SlotStamps) async -> RestoreOutcome {
+        guard let created = stamps.created(of: observed) else { return .superseded }
+        return await restorePinnedIfUnchanged(pin, observed: observed, observedCreated: created, pinWas: pin)
     }
 
     /// What `autoRepairPinnedIfMissing` found or did.
@@ -470,7 +560,7 @@ public enum Store {
         }
         let pinWas = pinned()
         guard let pin = savedAccount(matching: pinWas) else { return .noPin }
-        return .attempted(await restorePinnedIfUnchanged(pin, observed: observed, pinWas: pinWas))
+        return .attempted(await restorePinnedIfUnchanged(pin, observed: observed, observedCreated: nil, pinWas: pinWas))
     }
 
     /// What `ensureSlotReadyForLaunch` changed.
@@ -509,7 +599,7 @@ public enum Store {
         let pinWas = pinned()
         var pinError: String?
         if let pin = savedAccount(matching: pinWas) {
-            switch await restorePinnedIfUnchanged(pin, observed: observed, pinWas: pinWas) {
+            switch await restorePinnedIfUnchanged(pin, observed: observed, observedCreated: nil, pinWas: pinWas) {
             case .restored(let outcome): return .switchedToPin(outcome)
             case .superseded: return .superseded
             case .failed(let e): pinError = e
@@ -517,7 +607,7 @@ public enum Store {
         }
         // Last resort under a dangling marker: hand agy back its standard slot. Checked
         // again right before removing anything, as a sign-in may have just completed.
-        guard isUnchanged(slot: observed, pin: pinWas) else { return .superseded }
+        guard isUnchanged(slot: observed, created: nil, pin: pinWas) else { return .superseded }
         if case .missing(unifiedFlag: true) = observed,
            let e = (try? readStandardSlot())?.idTokenEmail, !e.isEmpty {
             let leftovers = try clearUnifiedSlot()

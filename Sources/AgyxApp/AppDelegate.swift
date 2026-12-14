@@ -21,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let danglingRepair = DanglingMarkerRepairer()
     /// Last repair problem logged, so a repeating one is logged once.
     private var repairNotice: String?
+    /// Last reason agy's slot could not be read, so a repeating one is logged once.
+    private var unreadableNotice: String?
     private var lastUpdated: Date?
     private var loading = false
     private var busy: String?
@@ -117,8 +119,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///   chosen account is put back (which also removes the marker) by
     ///   `repairDanglingMarker`, checked on every poll, not only when the stamps change,
     ///   and retried with back-off when it fails.
-    /// - Automatic restores never override a sign-in or switch that completes while
-    ///   the token is refreshed, and never touch a slot that cannot be read.
+    /// - Automatic restores never override a sign-in (even as the same account) or
+    ///   switch that completes while the token is refreshed, and never touch a slot
+    ///   that cannot be read (logged once per reason).
     private func watchLoop() async {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(8))
@@ -136,6 +139,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         slotEmail = email
         reloadAccounts()
         defer { render() }
+        if case .unreadable(let reason, _) = state {
+            // The item is there (its stamps changed) but its content cannot be used.
+            if reason != unreadableNotice { NSLog("agyx: could not read agy's sign-in, so left it as it is: \(reason)") }
+            unreadableNotice = reason
+        } else {
+            unreadableNotice = nil
+        }
         if let email, !isSaved(email) {
             if stamp.unifiedSession {
                 if unifiedNotice?.caseInsensitiveCompare(email) != .orderedSame {
@@ -164,9 +174,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? Store.setPinned(email)
             return
         }
-        // A running agy session refreshed another account's token into the slot.
+        // A running agy session refreshed another account's token into the slot. `stamp`
+        // was read before `state`, so a sign-in in between (even as the same account)
+        // leaves the slot alone.
         let pin = pinWas
-        switch await Task.detached(operation: { await Store.restorePinnedIfUnchanged(pin, observed: state, pinWas: pin) }).value {
+        switch await Task.detached(operation: { await Store.restorePinnedAfterDrift(pin, observed: state, stamps: stamp) }).value {
         case .restored(let outcome):
             await restored(outcome, because: "agy's credential changed to \(email)")
         case .superseded:

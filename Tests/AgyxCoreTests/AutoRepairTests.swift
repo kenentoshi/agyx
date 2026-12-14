@@ -3,7 +3,7 @@ import Testing
 @testable import AgyxCore
 
 /// Test accounts.
-private enum Acct {
+enum Acct {
     static func mail(_ user: String) -> String { user + "@" + "agyx.test" }
     /// In agy's standard slot.
     static let std = mail("std")
@@ -235,13 +235,15 @@ extension UnifiedSlotTests {
             try sb.saveAccount(Acct.std)
             try sb.saveAccount(Acct.pin)
             try Store.setPinned(Acct.pin)
+            let created = try #require(Store.slotStamps().standard?.created)
             let observed = Store.slotState()
             #expect(observed == .signedIn(email: Acct.std, unified: false))
             let counter = CallCounter()
             Store.freshTokenOverride = Self.refreshRacingSignIn(sb, as: Acct.racer, then: refresh, counter: counter)
             let attempts = sb.keychain.attempts
 
-            #expect(await Store.restorePinnedIfUnchanged(Acct.pin, observed: observed, pinWas: Acct.pin) == .superseded)
+            #expect(await Store.restorePinnedIfUnchanged(Acct.pin, observed: observed, observedCreated: created,
+                                                         pinWas: Acct.pin) == .superseded)
             try Self.expectSignInKept(sb, email: Acct.racer, standard: Acct.std, pin: Acct.pin, since: attempts)
         }
     }
@@ -508,7 +510,7 @@ extension UnifiedSlotTests {
 
             let outcome = try await Store.switchTo(email: Acct.pin)
             #expect(outcome.leftovers.count == 1)
-            #expect(outcome.leftovers.first?.hasPrefix(Store.agyUnifiedFileURL.path) == true)
+            #expect(outcome.leftovers.first?.contains(Store.agyUnifiedFileURL.path) == true)
             #expect(outcome.warning?.contains(Store.agyUnifiedFileURL.path) == true)
 
             #expect(try Store.readStandardSlot().idTokenEmail == Acct.pin)

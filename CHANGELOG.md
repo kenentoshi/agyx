@@ -18,9 +18,12 @@ update dialog and in the GitHub release. This project follows [Semantic Versioni
   every check after that, retrying after 16, 32, then every 64 seconds while it fails (for example offline).
 - Automatic repairs (`agyx start`, the menu bar) only act when agy's credential is confirmed missing. A credential
   that cannot be read (a keychain error, an unexpected format) is left as it is with a warning, and a sign-in or
-  switch that completes while the chosen account's token is refreshed is kept instead of being overwritten.
-- Once a switch has taken effect (the unified marker is gone), the chosen account follows it even if leftovers of
-  the old unified session cannot be removed; those are reported as a warning instead of failing the switch.
+  switch that completes while the chosen account's token is refreshed is kept instead of being overwritten, even
+  a new sign-in with the account agy already used.
+- A switch first makes sure the chosen account can be saved (`~/.config/agyx` is writable) and otherwise fails
+  without touching agy. Once it has taken effect (the unified marker is gone), the chosen account follows it even
+  if leftovers of the old unified session cannot be removed; those, and a choice that could still not be saved,
+  are reported as a warning naming the account agy now starts as, instead of failing the switch.
 - `agyx import` refuses a unified-session sign-in, which agyx cannot refresh, and points to
   `agyx add --hint EMAIL` instead.
 
