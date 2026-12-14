@@ -7,27 +7,26 @@ import Foundation
 /// (a new one, a resumed one, or one picked with /resume) and `Resuming conversation
 /// <id>` when it resumes one, to ~/.gemini/antigravity-cli/log/cli-YYYYMMDD_HHMMSS.log.
 public enum ConversationResolver {
-    /// The conversation `info`'s agy shows now: the last one its log names, else the
-    /// one it was started on (nil for a new conversation nothing was sent in yet).
+    /// The conversation `info`'s agy shows now: the last one its own log names, else
+    /// the one it was started on (nil for a new conversation nothing was sent in yet).
     public static func resolve(_ info: RunInfo, logDir: URL = Sessions.logDir,
                                processes: any ProcessProbe = Sessions.processes) -> String? {
-        if let log = logFile(for: info, in: logDir, processes: processes), let id = lastConversation(inLogAt: log) {
+        if let log = logFile(of: info.child, in: logDir, processes: processes), let id = lastConversation(inLogAt: log) {
             return id
         }
         return info.conversation
     }
 
-    /// agy's log for `info`'s child: the cli-*.log in `dir` it holds open for writing.
-    /// When its open files cannot be read, or hold no such log, the log named after
-    /// the child's start time.
+    /// The log of agy process `child`: the cli-*.log in `dir` it holds open for
+    /// writing. Nil when its open files cannot be read or hold no such log.
     ///
     /// Only a log open for writing counts: agy also opens other agy processes' logs,
-    /// read-only.
-    public static func logFile(for info: RunInfo, in dir: URL, processes: any ProcessProbe) -> URL? {
-        if let files = processes.openFiles(of: info.child), let own = ownLog(files, in: dir) {
-            return own
-        }
-        return info.startedAt.flatMap { logFile(startedAt: $0, in: dir) }
+    /// read-only. Nothing else is tried: a log matched by its name's time stamp may
+    /// belong to another agy started a second apart, and its conversation would then
+    /// be resumed in the wrong terminal.
+    public static func logFile(of child: Int32, in dir: URL, processes: any ProcessProbe) -> URL? {
+        guard child > 0, let files = processes.openFiles(of: child) else { return nil }
+        return ownLog(files, in: dir)
     }
 
     static func ownLog(_ files: [OpenFile], in dir: URL) -> URL? {
@@ -48,21 +47,6 @@ public enum ConversationResolver {
         guard let p = realpath(path, nil) else { return (path as NSString).standardizingPath }
         defer { free(p) }
         return String(cString: p)
-    }
-
-    /// agy names its log after its start time; the first one created at or after
-    /// `startedAt` (a second early allowed, half a minute late at most).
-    public static func logFile(startedAt: Date, in dir: URL) -> URL? {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "'cli-'yyyyMMdd_HHmmss'.log'"
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        let hits = names.compactMap { n -> (Date, String)? in
-            guard let d = f.date(from: n), d >= startedAt.addingTimeInterval(-1),
-                  d <= startedAt.addingTimeInterval(30) else { return nil }
-            return (d, n)
-        }
-        return hits.min { $0.0 < $1.0 }.map { dir.appendingPathComponent($0.1) }
     }
 
     public static func lastConversation(inLogAt url: URL) -> String? {

@@ -41,6 +41,9 @@ public enum Restart {
 
         public static let usage = "usage: agyx restart ACCOUNT [--delay SECONDS | --now] [--force] [--pid PID] [--terminal ID] [--json]"
 
+        /// The longest `--delay`: a day.
+        public static let maxDelay: Double = 86_400
+
         /// Parses `agyx restart`'s arguments.
         public static func parse(_ args: [String]) throws -> Options {
             var selectors: [String] = []
@@ -63,8 +66,8 @@ public enum Restart {
                 case "--delay":
                     try once(a, delay)
                     let v = try value(a)
-                    guard let d = Double(v), d.isFinite, d >= 0 else {
-                        throw AgyxError.failed("--delay needs a number of seconds, not \"\(v)\"")
+                    guard let d = Double(v), d.isFinite, d >= 0, d <= maxDelay, Int(exactly: d.rounded()) != nil else {
+                        throw AgyxError.failed("--delay needs a number of seconds from 0 to \(Int(maxDelay)), not \"\(v)\"")
                     }
                     delay = d
                 case "--now": now = true
@@ -148,6 +151,12 @@ public enum Restart {
     /// and is never read. Without one, `environment` names this session's supervisor
     /// and conversation. Unless `force`, a session that already runs as the account is
     /// left alone: no switch, no request, no signal.
+    ///
+    /// The session is stamped as it is found and checked again after each wait: a
+    /// session that restarted agy, ended, or whose pid now belongs to another process
+    /// is never switched for (before the switch) or signalled (after it). Once the
+    /// switch took effect, a failure to restart the session says so, with the switch's
+    /// own warning, instead of hiding it.
     public static func perform(_ o: Options, environment: [String: String],
                                usage: @Sendable ([String]) async -> [UsageResult] = { await API.usage(for: $0) }) async throws -> Outcome {
         let accounts = try Store.accounts()
@@ -160,27 +169,83 @@ public enum Restart {
             conversation = ConversationResolver.resolve(found)
             current = found.email
         } else {
-            info = environment[Sessions.supervisorEnvKey].flatMap { Int32($0) }.flatMap { Sessions.liveInfo(pid: $0) }
-            conversation = environment["ANTIGRAVITY_CONVERSATION_ID"].flatMap(nonEmpty)
-            current = info?.email ?? Store.slotEmail()
+            let own = ownSession(environment)
+            info = own.info
+            conversation = own.conversation
+            current = own.current
         }
+        let stamp = try info.map(Sessions.stamp)
         let account = try await choose(o.selector, from: accounts, current: current, force: o.force, usage: usage)
         var outcome = Outcome(status: .switchedOnly, email: account.email, alias: account.alias, pid: info?.pid,
                               hcTerminalId: info?.hcTerminalId, conversationId: conversation, timing: o.timing, warning: nil)
-        guard let info else {
+        guard let info, let stamp else {
             outcome.warning = try await Store.switchTo(email: account.email).warning
             return outcome
+        }
+        do {
+            _ = try Sessions.verifyIdle(stamp)
+        } catch {
+            throw AgyxError.failed("\(error); nothing was switched or restarted")
         }
         if !o.force, let running = info.email, running.caseInsensitiveCompare(account.email) == .orderedSame {
             outcome.status = .alreadyRunning
             return outcome
         }
         // Switch now as well, so the account is in place even if the restart is interrupted.
-        outcome.warning = try await Store.switchTo(email: account.email).warning
-        try Sessions.submit(RestartRequest(email: account.email, conversation: conversation, delay: o.timing.delay),
-                            to: info.pid)
+        let switched = try await Store.switchTo(email: account.email)
+        outcome.warning = switched.warning
+        do {
+            try Sessions.submit(email: account.email, conversation: conversation, delay: o.timing.delay, to: stamp)
+        } catch {
+            var msg = "agy is switched to \(account.email) for new sessions, but the session in \(stamp.label) was not restarted: \(error)"
+            if let w = switched.warning { msg += "\n\(w)" }
+            throw AgyxError.failed(msg)
+        }
         outcome.status = .requested
         return outcome
+    }
+
+    /// The session this command runs in, from agy's environment: its supervisor's
+    /// record (nil outside `agyx start`), its conversation, and the account it runs as
+    /// (agy's slot when no record names one).
+    static func ownSession(_ environment: [String: String]) -> (info: RunInfo?, conversation: String?, current: String?) {
+        let info = environment[Sessions.supervisorEnvKey].flatMap { Int32($0) }.flatMap { Sessions.liveInfo(pid: $0) }
+        let conversation = environment["ANTIGRAVITY_CONVERSATION_ID"].flatMap(nonEmpty)
+        return (info, conversation, info?.email ?? Store.slotEmail())
+    }
+
+    /// An account with its number in `agyx ls`.
+    public struct NumberedAccount: Sendable, Equatable {
+        public var number: Int
+        public var account: Account
+    }
+
+    /// The accounts a session running as `current` could switch to.
+    static func otherAccounts(_ accounts: [Account], current: String?) -> [NumberedAccount] {
+        accounts.enumerated()
+            .filter { _, a in current.map { a.email.caseInsensitiveCompare($0) != .orderedSame } ?? true }
+            .map { NumberedAccount(number: $0.offset + 1, account: $0.element) }
+    }
+
+    /// `next`/`other` with more than one account to switch to.
+    public struct Ambiguity: Sendable, Equatable {
+        /// The account the session runs as.
+        public var current: String?
+        public var others: [NumberedAccount]
+    }
+
+    /// From inside a session (no target) and without --json: when the selector means
+    /// "the other account" and the session (by the account it runs as) could switch to
+    /// more than one, those accounts, for the agent to ask the user which. Nil
+    /// otherwise, including for an account whose alias or email is `next` or `other`
+    /// (the selector names it, as with --json).
+    public static func ambiguousOther(_ o: Options, environment: [String: String]) throws -> Ambiguity? {
+        guard o.target == nil, !o.json else { return nil }
+        let accounts = try Store.accounts()
+        guard AccountChoice.parse(o.selector, accounts: accounts) == .other else { return nil }
+        let current = ownSession(environment).current
+        let others = otherAccounts(accounts, current: current)
+        return others.count > 1 ? Ambiguity(current: current, others: others) : nil
     }
 
     /// The account `selector` names for a session running as `current`. `best` checks
@@ -194,14 +259,12 @@ public enum Restart {
             let results = await usage(accounts.map(\.email))
             return try BestAccount.pick(accounts: accounts, usage: results, excluding: force ? nil : current)
         case .other:
-            let others = accounts.filter { a in
-                current.map { a.email.caseInsensitiveCompare($0) != .orderedSame } ?? true
-            }
+            let others = otherAccounts(accounts, current: current)
             guard others.count == 1 else {
                 if others.isEmpty { throw AgyxError.failed("there is no other account to switch this session to") }
                 throw AgyxError.failed("this session could switch to any of \(others.count) other accounts; name one (see `agyx ls`) or use `best`")
             }
-            return others[0]
+            return others[0].account
         case .named:
             return accounts[try Store.find(selector, in: accounts)]
         }

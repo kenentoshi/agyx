@@ -81,29 +81,34 @@ struct ExternalRestartTests {
             let dir = Sessions.logDir
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let log = dir.appendingPathComponent("cli-20261214_090000.log")
+            sb.processes.setOpenFiles(301, [OpenFile(fd: 1, path: log.path, writable: true)])
             // An empty log (a new pane nothing was sent in yet).
             try sb.touch(log)
-            #expect(ConversationResolver.logFile(for: info, in: dir, processes: sb.processes) == log)
+            #expect(ConversationResolver.logFile(of: 301, in: dir, processes: sb.processes) == log)
             #expect(ConversationResolver.resolve(info) == ID.c)
             // A log without any conversation.
             try sb.touch(log, "I1214 09:00:00.000001 1 main.go:1] starting\n")
             #expect(ConversationResolver.resolve(info) == ID.c)
             info.conversation = nil
             #expect(ConversationResolver.resolve(info) == nil)
-            // No start time and unreadable descriptors: nothing to read.
-            info.startedAt = nil
-            try sb.touch(log, Self.streaming(ID.a))
-            #expect(ConversationResolver.resolve(info) == nil)
             // Once the log names one, the log wins.
-            info.startedAt = started
+            try sb.touch(log, Self.streaming(ID.a))
             info.conversation = ID.c
             #expect(ConversationResolver.resolve(info) == ID.a)
+            // Unreadable descriptors: the log named after the start time is not read.
+            sb.processes.setOpenFiles(301, nil)
+            #expect(ConversationResolver.logFile(of: 301, in: dir, processes: sb.processes) == nil)
+            #expect(ConversationResolver.resolve(info) == ID.c)
+            info.conversation = nil
+            #expect(ConversationResolver.resolve(info) == nil)
+            // No agy (between two): nothing is looked up.
+            #expect(ConversationResolver.logFile(of: 0, in: dir, processes: sb.processes) == nil)
         }
     }
 
-    /// Two agy started within the same second: matching logs by start time gives
-    /// both the same log; the log each holds open for writing tells them apart.
-    @Test func openLogOfTheChildBeatsTheStartTime() async throws {
+    /// Two agy started a second apart: the log each holds open for writing tells them
+    /// apart; a log is never matched by the time stamp in its name.
+    @Test func onlyTheLogTheChildHoldsOpenCounts() async throws {
         try await Sandbox.run { sb in
             let dir = Sessions.logDir
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -114,7 +119,6 @@ struct ExternalRestartTests {
             let started = Self.logDate("20261214_101010").addingTimeInterval(0.4)
             let one = RunInfo(pid: 100, child: 101, email: nil, cwd: "/", startedAt: started)
             let two = RunInfo(pid: 200, child: 201, email: nil, cwd: "/", startedAt: started)
-            #expect(ConversationResolver.logFile(startedAt: started, in: dir) == first)
 
             // The kernel reports canonical paths (/private/var/... for /var/...).
             func real(_ u: URL) -> String { ConversationResolver.canonicalPath(u.path) }
@@ -126,17 +130,20 @@ struct ExternalRestartTests {
                                             OpenFile(fd: 13, path: real(first), writable: false)])
             #expect(ConversationResolver.resolve(one) == ID.a)
             #expect(ConversationResolver.resolve(two) == ID.b)
-            #expect(ConversationResolver.logFile(for: two, in: dir, processes: sb.processes)?.path == real(second))
+            #expect(ConversationResolver.logFile(of: 201, in: dir, processes: sb.processes)?.path == real(second))
 
-            // Only another agy's log, read-only, or a cli-*.log elsewhere: not its own.
+            // Only another agy's log, read-only, or a cli-*.log elsewhere: not its own,
+            // and the log named after its start time is not read instead.
             let elsewhere = sb.root.appendingPathComponent("cli-20261214_101011.log")
             try sb.touch(elsewhere, Self.streaming(ID.c))
             sb.processes.setOpenFiles(201, [OpenFile(fd: 13, path: real(second), writable: false),
                                             OpenFile(fd: 1, path: real(elsewhere), writable: true)])
-            #expect(ConversationResolver.resolve(two) == ID.a)
-            // Descriptors that cannot be read: back to the start time.
+            #expect(ConversationResolver.resolve(two) == nil)
+            // Descriptors that cannot be read, or none at all.
             sb.processes.setOpenFiles(201, nil)
-            #expect(ConversationResolver.resolve(two) == ID.a)
+            #expect(ConversationResolver.resolve(two) == nil)
+            sb.processes.setOpenFiles(201, [])
+            #expect(ConversationResolver.resolve(two) == nil)
         }
     }
 
@@ -401,6 +408,8 @@ struct ExternalRestartTests {
             (["--pid", "4242", "b"], Restart.Options(selector: "b", target: .pid(4242))),
             (["--pid", "4242", "--terminal", "t1", "b"],
              Restart.Options(selector: "b", target: .pidAndTerminal(pid: 4242, terminal: "t1"))),
+            (["--delay", "3.5", "b"], Restart.Options(selector: "b", timing: .after(seconds: 3.5))),
+            (["--delay", "86400", "b"], Restart.Options(selector: "b", timing: .after(seconds: 86_400))),
         ]
         for (args, want) in ok {
             #expect(try Restart.Options.parse(args) == want, "\(args)")
@@ -415,6 +424,12 @@ struct ExternalRestartTests {
             (["--delay", "x", "b"], "--delay"),
             (["--delay", "-1", "b"], "--delay"),
             (["--delay", "nan", "b"], "--delay"),
+            // Finite, but too long to wait (and past Int: printing it would trap).
+            (["--delay", "1e20", "b"], "from 0 to 86400"),
+            (["--delay", "1e308", "b"], "from 0 to 86400"),
+            (["--delay", "86401", "b"], "from 0 to 86400"),
+            (["--delay", "86400.6", "b"], "from 0 to 86400"),
+            (["--delay", "inf", "b"], "from 0 to 86400"),
             (["--terminal", "", "b"], "--terminal"),
             (["--pid", "1", "--pid", "2", "b"], "more than once"),
             (["--bogus", "b"], "unknown flag"),
@@ -446,6 +461,14 @@ struct ExternalRestartTests {
         return info
     }
 
+    /// The request waiting for supervisor `pid`, with its id (checked to be a UUID) left out.
+    static func pending(_ pid: Int32) -> RestartRequest? {
+        guard var r = Sessions.readRequest(for: pid) else { return nil }
+        #expect(r.requestId.flatMap(UUID.init(uuidString:)) != nil, "request id \(r.requestId ?? "nil")")
+        r.requestId = nil
+        return r
+    }
+
     static func accountsSaved(_ sb: Sandbox, _ emails: String...) throws {
         Store.freshTokenOverride = { Sandbox.token("fresh-\($0)") }
         for e in emails { try sb.saveAccount(e) }
@@ -469,7 +492,7 @@ struct ExternalRestartTests {
                                                 environment: env, usage: Self.noUsage)
             #expect(out.status == .requested && out.restarted)
             #expect(out.email == Self.eb && out.pid == 500 && out.hcTerminalId == "t1" && out.conversationId == ID.b)
-            #expect(Sessions.readRequest(for: 500) == RestartRequest(email: Self.eb, conversation: ID.b, delay: 0))
+            #expect(Self.pending(500) == RestartRequest(email: Self.eb, conversation: ID.b, delay: 0, expectedChild: 501))
             #expect(Sessions.readRequest(for: 700) == nil)
             #expect(sb.processes.sent == [.init(signal: SIGUSR1, pid: 500)])
             #expect(Store.slotEmail() == Self.eb)
@@ -493,7 +516,7 @@ struct ExternalRestartTests {
                                                 environment: env, usage: Self.noUsage)
             #expect(out.status == .requested && out.alias == "spare" && out.hcTerminalId == nil)
             // Without --now the supervisor waits for agy's reply, as before.
-            #expect(Sessions.readRequest(for: 500) == RestartRequest(email: Self.eb, conversation: ID.a, delay: nil))
+            #expect(Self.pending(500) == RestartRequest(email: Self.eb, conversation: ID.a, delay: nil, expectedChild: 501))
             #expect(sb.processes.sent == [.init(signal: SIGUSR1, pid: 500)])
         }
     }
@@ -516,7 +539,7 @@ struct ExternalRestartTests {
             let forced = try await Restart.perform(try Restart.Options.parse(["--terminal", "t1", "--now", "--force", Self.eb]),
                                                    environment: [:], usage: Self.noUsage)
             #expect(forced.status == .requested)
-            #expect(Sessions.readRequest(for: 500) == RestartRequest(email: Self.eb, conversation: ID.b, delay: 0))
+            #expect(Self.pending(500) == RestartRequest(email: Self.eb, conversation: ID.b, delay: 0, expectedChild: 501))
             #expect(sb.processes.sent == [.init(signal: SIGUSR1, pid: 500)])
         }
     }
@@ -538,6 +561,8 @@ struct ExternalRestartTests {
             #expect(out.email == Self.ea && out.status == .requested)
             #expect(Sessions.readRequest(for: 500)?.email == Self.ea)
 
+            // The supervisor dropped that request (a restart under way is never replaced).
+            try FileManager.default.removeItem(at: Sessions.requestURL(500))
             // --force lets the session's own account win.
             let forced = try await Restart.perform(try Restart.Options.parse(["--terminal", "t1", "--now", "--force", "best"]),
                                                    environment: [:], usage: usage)
@@ -621,7 +646,7 @@ struct ExternalRestartTests {
             let env = [Sessions.supervisorEnvKey: "500", "ANTIGRAVITY_CONVERSATION_ID": ID.caller]
             let out = try await Restart.perform(try Restart.Options.parse([Self.eb]), environment: env, usage: Self.noUsage)
             #expect(out.status == .requested && out.conversationId == ID.caller)
-            #expect(Sessions.readRequest(for: 500) == RestartRequest(email: Self.eb, conversation: ID.caller, delay: nil))
+            #expect(Self.pending(500) == RestartRequest(email: Self.eb, conversation: ID.caller, delay: nil, expectedChild: 501))
             #expect(sb.processes.sent == [.init(signal: SIGUSR1, pid: 500)])
         }
     }

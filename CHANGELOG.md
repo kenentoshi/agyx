@@ -8,12 +8,19 @@ update dialog and in the GitHub release. This project follows [Semantic Versioni
 ### Added
 - `agyx ps [--json]` lists the running agy sessions started by `agyx start`: supervisor pid, Herdr terminal
   (`HC_TERMINAL_ID`), account and alias, the conversation agy is on, working directory and start time. The
-  conversation comes from agy's own log, found through the log file that agy process holds open for writing (so
-  sessions started in the same second are told apart), else by its start time, else the conversation it was started
-  on. Records of sessions that are gone are removed; ones that cannot be checked are left alone.
+  conversation comes from agy's own log, the log file that agy process holds open for writing (so sessions started
+  in the same second are told apart), else the conversation it was started on; a log is never matched by the time in
+  its name, which may be another session's. Records of sessions that are gone are removed; ones that cannot be
+  checked are left alone.
 - `agyx restart ACCOUNT --terminal ID` (or `--pid PID`) switches another session from outside it, for example after
   it ran out of quota, and restarts its agy on that session's own conversation. A terminal running more than one
-  agyx session, or `--pid` and `--terminal` naming different ones, is an error.
+  agyx session, or `--pid` and `--terminal` naming different ones, is an error. The session is checked again after
+  the quota check and after the switch: one that restarted agy, ended, or whose pid now belongs to another process
+  is not switched for, or not signalled. When the switch took effect but the restart could not be requested, the
+  error says so, with the switch's own warning.
+- A session takes one restart at a time: while one is requested or under way (until the new agy has started),
+  further `agyx restart` requests for it fail instead of replacing it, and a request for an agy that has already
+  exited is dropped instead of being carried out when the next one exits.
 - `agyx restart --now` restarts agy right away instead of waiting for the reply; `--json` prints the result.
 - `agyx restart best` picks the other account with the most quota left: highest lowest 5-hour bucket, then weekly,
   then lowest bucket, ties in `agyx ls` order. Accounts whose quota cannot be read or that are used up are never
@@ -24,9 +31,10 @@ update dialog and in the GitHub release. This project follows [Semantic Versioni
 - `agyx start` records the Herdr terminal, start time and conversation of every agy it starts. A restart request
   without a conversation now resumes the one agy is on (read from its log before agy is stopped) instead of
   starting a new one, and waiting for the reply watches the log agy holds open.
-- `agyx restart` rejects an invalid `--delay`, unknown flags and `--now` together with `--delay`. `next` is the
-  other account of the session being restarted; with several, `--terminal`, `--pid` and `--json` fail instead of
-  listing them for the agent.
+- `agyx restart` rejects an invalid `--delay` (more than 86400 seconds included), unknown flags and `--now` together
+  with `--delay`. `next` is the other account of the session being restarted, counted from the account that session
+  runs as; with several, `--terminal`, `--pid` and `--json` fail instead of listing them for the agent. An account
+  whose alias is `next` or `other` is that account, with or without `--json`.
 
 ### Fixed
 - Works with agy 1.5.30's unified session. While `~/.gemini/antigravity-unified-session` exists, agy reads only

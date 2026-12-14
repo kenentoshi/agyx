@@ -55,30 +55,32 @@ enum Supervisor {
         var saved = termios()
         let haveTTY = tcgetattr(STDIN_FILENO, &saved) == 0
 
-        let state = ChildState()
+        let coordinator = RestartCoordinator()
         let usr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .global())
         usr1.setEventHandler {
-            guard let req = Sessions.readRequest(for: me), let info = state.info else { return }
-            let pid = info.child
-            // Only a wait for the reply needs agy's log (the agent's own restart).
-            let log = req.delay == nil
-                ? ConversationResolver.logFile(for: info, in: Sessions.logDir, processes: Sessions.processes) : nil
+            // At most one request is taken on per agy; a later one is refused by
+            // `agyx restart`, and one for an agy that is gone is dropped.
+            guard let claim = Sessions.receive(for: me, into: coordinator) else { return }
+            let pid = claim.child
+            // Only a wait for the reply needs agy's log (the agent's own restart), and
+            // only the log this agy holds open counts.
+            let log = claim.stop == .afterReply
+                ? ConversationResolver.logFile(of: pid, in: Sessions.logDir, processes: Sessions.processes) : nil
             let offset = log.map(fileSize) ?? 0
             DispatchQueue.global().async {
-                switch req.delay {
-                case nil: waitForReply(log: log, offset: offset, timeout: 90)
-                case let d? where d > 0: Thread.sleep(forTimeInterval: d)
-                default: break  // --now: stop agy right away.
+                switch claim.stop {
+                case .afterReply: waitForReply(log: log, offset: offset, timeout: 90)
+                case .at(let t): if t.timeIntervalSinceNow > 0 { Thread.sleep(until: t) }
                 }
-                guard state.pid == pid else { return }
+                guard coordinator.mayStop(claim) else { return }
                 // A request without a conversation takes the one agy is on, read while
                 // agy still holds its log open.
-                if req.conversation?.isEmpty ?? true {
-                    state.note(conversation: ConversationResolver.resolve(info), of: pid)
+                if claim.request.conversation?.isEmpty ?? true {
+                    coordinator.note(conversation: ConversationResolver.resolve(claim.info), for: claim)
                 }
                 kill(pid, SIGTERM)
                 DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-                    if state.pid == pid { kill(pid, SIGKILL) }
+                    if coordinator.isRunning(pid) { kill(pid, SIGKILL) }
                 }
             }
         }
@@ -136,21 +138,19 @@ enum Supervisor {
             argv.forEach { free($0) }
             guard rc == 0 else { fail("start agy: \(String(cString: strerror(rc)))") }
 
-            let info = RunInfo(pid: me, child: pid, email: email, cwd: cwd, hcTerminalId: terminal,
-                               startedAt: Date(), conversation: conversation)
-            state.info = info
-            try? Sessions.write(info)
+            Sessions.started(RunInfo(pid: me, child: pid, email: email, cwd: cwd, hcTerminalId: terminal,
+                                     startedAt: Date(), conversation: conversation), in: coordinator)
 
             var status: Int32 = 0
             while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-            let noted = state.childEnded()
-
-            guard let req = Sessions.readRequest(for: me) else {
-                try? FileManager.default.removeItem(at: Sessions.infoURL(me))
+            // Only the restart taken on for this agy; until the next agy starts, the
+            // record shows the session restarting, so no request can be made for it.
+            let ended = Sessions.ended(child: pid, of: me, in: coordinator)
+            guard let claim = ended.claim else {
                 let code = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
                 exit(code)
             }
-            try? FileManager.default.removeItem(at: Sessions.requestURL(me))
+            let req = claim.request
 
             // agy was stopped from outside; put the terminal back before starting it again.
             if haveTTY { tcsetattr(STDIN_FILENO, TCSANOW, &saved) }
@@ -163,7 +163,7 @@ enum Supervisor {
             // The request's conversation; else the one agy was on when it was stopped
             // (noted then), or failing that the last one its log shows.
             conversation = req.conversation.flatMap { $0.isEmpty ? nil : $0 }
-                ?? noted.conversation ?? noted.info.flatMap { ConversationResolver.resolve($0) }
+                ?? ended.conversation ?? ConversationResolver.resolve(claim.info)
             args = Sessions.restartArguments(args, conversation: conversation)
             FileHandle.standardError.write(Data("agyx: restarting agy as \(req.email)…\n".utf8))
         }
@@ -174,8 +174,12 @@ enum Supervisor {
     /// the one this command runs in (the agent's own restart).
     static func requestRestart(_ o: Restart.Options) async throws {
         let own = o.target == nil
-        if own, !o.json, ["next", "other"].contains(o.selector.lowercased()), try await askWhenAmbiguous() { return }
-        let outcome = try await Restart.perform(o, environment: ProcessInfo.processInfo.environment)
+        let environment = ProcessInfo.processInfo.environment
+        if let ambiguity = try Restart.ambiguousOther(o, environment: environment) {
+            await ask(ambiguity)
+            return
+        }
+        let outcome = try await Restart.perform(o, environment: environment)
         if o.json {
             print(try JSONOutput.string(outcome))
             return
@@ -218,20 +222,16 @@ enum Supervisor {
 
 extension Supervisor {
     /// "Switch to another account" is only unambiguous with one other account. With
-    /// more, prints them with their quota for the agent to ask the user, and returns true.
-    static func askWhenAmbiguous() async throws -> Bool {
-        let accounts = try Store.accounts()
-        let current = Store.slotEmail()
-        let others = accounts.enumerated().filter {
-            $0.element.email.caseInsensitiveCompare(current ?? "") != .orderedSame
-        }
-        guard others.count > 1 else { return false }
-        let usage = await API.usage(for: others.map(\.element.email))
+    /// more, prints them with their quota for the agent to ask the user.
+    static func ask(_ ambiguity: Restart.Ambiguity) async {
+        let others = ambiguity.others
+        let usage = await API.usage(for: others.map(\.account.email))
         print("There is more than one other account. Do not pick one yourself: show the user this list and ask which account to switch to, then run `agyx restart ACCOUNT` with the number or alias they choose.")
-        if let current { print("agy uses \(current) now.") }
+        if let current = ambiguity.current { print("This session runs as \(current) now.") }
         print("")
-        for ((i, a), u) in zip(others, usage) {
-            var line = "\(i + 1). \(a.email)"
+        for (n, u) in zip(others, usage) {
+            let a = n.account
+            var line = "\(n.number). \(a.email)"
             if let alias = a.alias { line += " (\(alias))" }
             if let tier = u.tier { line += ", \(tier)" }
             print(line)
@@ -250,35 +250,6 @@ extension Supervisor {
                 }
                 print("   \(g.shortName): \(parts.joined(separator: ", "))")
             }
-        }
-        return true
-    }
-}
-
-/// The agy process the supervisor runs now, shared with the SIGUSR1 handler.
-final class ChildState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _info: RunInfo?
-    private var noted: String?
-
-    /// The running agy's record; nil between two agy processes.
-    var info: RunInfo? {
-        get { lock.withLock { _info } }
-        set { lock.withLock { _info = newValue; noted = nil } }
-    }
-
-    var pid: pid_t { info?.child ?? 0 }
-
-    /// Remembers the conversation agy `child` was on as it is being stopped.
-    func note(conversation: String?, of child: pid_t) {
-        lock.withLock { if _info?.child == child { noted = conversation } }
-    }
-
-    /// Forgets the agy that ended; returns its record and the conversation noted for it.
-    func childEnded() -> (info: RunInfo?, conversation: String?) {
-        lock.withLock {
-            defer { _info = nil; noted = nil }
-            return (_info, noted)
         }
     }
 }
