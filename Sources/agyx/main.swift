@@ -89,7 +89,7 @@ func cmdUsage(_ selectors: [String], json: Bool) async throws {
 
 func cmdRun(_ selector: String, _ agyArgs: [String]) async throws -> Never {
     let a = try Store.account(selector)
-    try await Store.switchTo(email: a.email)
+    if let w = try await Store.switchTo(email: a.email).warning { Supervisor.warn(w) }
     FileHandle.standardError.write(Data("agyx: starting agy as \(a.email)\n".utf8))
     await Supervisor.run(agyArgs: agyArgs)
 }
@@ -133,8 +133,9 @@ func main() async {
         case "use", "switch":
             guard args.count == 1 else { fail("usage: agyx use ACCOUNT") }
             let a = try Store.account(args[0])
-            try await Store.switchTo(email: a.email)
+            let outcome = try await Store.switchTo(email: a.email)
             print("agy will start as \(a.email)")
+            if let w = outcome.warning { Supervisor.warn(w) }
         case "run":
             guard let sel = args.first else { fail("usage: agyx run ACCOUNT [AGY ARGS]") }
             try await cmdRun(sel, Array(args.dropFirst()))

@@ -14,7 +14,13 @@ update dialog and in the GitHub release. This project follows [Semantic Versioni
 - `agyx start` puts the chosen account back before starting agy when agy has no usable sign-in (for example a
   leftover unified marker), instead of dropping into agy's sign-in page; failures only print a warning.
 - The menu bar app notices the unified marker and its keychain item, and with "keep chosen account" on restores the
-  chosen account when the marker is left without a credential.
+  chosen account when the marker is left without a credential: at launch, when the option is turned on, and on
+  every check after that, retrying after 16, 32, then every 64 seconds while it fails (for example offline).
+- Automatic repairs (`agyx start`, the menu bar) only act when agy's credential is confirmed missing. A credential
+  that cannot be read (a keychain error, an unexpected format) is left as it is with a warning, and a sign-in or
+  switch that completes while the chosen account's token is refreshed is kept instead of being overwritten.
+- Once a switch has taken effect (the unified marker is gone), the chosen account follows it even if leftovers of
+  the old unified session cannot be removed; those are reported as a warning instead of failing the switch.
 - `agyx import` refuses a unified-session sign-in, which agyx cannot refresh, and points to
   `agyx add --hint EMAIL` instead.
 

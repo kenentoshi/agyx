@@ -176,9 +176,14 @@ public enum Store {
 
     /// The slot agy will use on its next start: the unified one while the marker
     /// exists (even when that slot is missing, as agy then asks to sign in), else
-    /// the standard one.
+    /// the standard one. Throws `AgyxError.notFound` only when that slot is
+    /// confirmed absent; any other error means it could not be read.
     public static func readSlot() throws -> AgySlot {
-        guard isUnifiedSessionActive else { return try readStandardSlot() }
+        try readSlot(unified: isUnifiedSessionActive)
+    }
+
+    static func readSlot(unified: Bool) throws -> AgySlot {
+        guard unified else { return try readStandardSlot() }
         let v: String
         do {
             v = try keychain.get(service: agyService, account: agyUnifiedAccount)
@@ -201,10 +206,45 @@ public enum Store {
         }
     }
 
-    /// The account agy will start as, or nil when it will ask to sign in.
+    /// What agy will find in the slot it reads on its next start.
+    public enum SlotState: Equatable, Sendable {
+        /// agy starts as `email`; `unified` says it reads the unified-session slot.
+        case signedIn(email: String, unified: Bool)
+        /// The slot agy reads is confirmed absent (the keychain said "not found"), so
+        /// agy will ask to sign in. `unifiedFlag`: under the unified-session marker.
+        case missing(unifiedFlag: Bool)
+        /// The slot could not be read (keychain error, unexpected format, no email).
+        /// agy may well be signed in, so nothing may repair or remove it.
+        case unreadable(reason: String, unifiedFlag: Bool)
+
+        public var email: String? {
+            if case .signedIn(let e, _) = self { return e }
+            return nil
+        }
+    }
+
+    /// Probes agy's slot. Only a confirmed absence reads as `.missing`; every other
+    /// failure is `.unreadable`, which automatic repairs must leave alone.
+    public static func slotState() -> SlotState {
+        let unified = isUnifiedSessionActive
+        do {
+            let s = try readSlot(unified: unified)
+            guard let e = s.idTokenEmail, !e.isEmpty else {
+                return .unreadable(reason: "agy's keychain item \(agyService)/\(unified ? agyUnifiedAccount : agyAccount) has no email",
+                                   unifiedFlag: unified)
+            }
+            return .signedIn(email: e, unified: unified)
+        } catch AgyxError.notFound {
+            return .missing(unifiedFlag: unified)
+        } catch {
+            return .unreadable(reason: "\(error)", unifiedFlag: unified)
+        }
+    }
+
+    /// The account agy will start as, or nil when it will ask to sign in (or its
+    /// slot cannot be read).
     public static func slotEmail() -> String? {
-        guard let e = (try? readSlot())?.idTokenEmail, !e.isEmpty else { return nil }
-        return e
+        slotState().email
     }
 
     /// What `watchLoop` compares to notice sign-ins and refreshes in either slot.
@@ -231,6 +271,10 @@ public enum Store {
             }
             return false
         }
+
+        /// The unified marker exists without its keychain item, as far as the stamps
+        /// tell (a keychain error also reads as no item): worth probing with `slotState()`.
+        public var suggestsDanglingMarker: Bool { unifiedSession && unified == nil }
     }
 
     public static func slotStamps() -> SlotStamps {
@@ -241,13 +285,35 @@ public enum Store {
             unified: active ? keychain.stamps(service: agyService, account: agyUnifiedAccount) : nil)
     }
 
-    /// Removes agy's unified-session state (marker, keychain item, file mirrors) so
-    /// agy goes back to the standard slot. Missing pieces are fine; other errors are not.
-    public static func clearUnifiedSlot() throws {
+    /// Removes agy's unified-session state so agy goes back to the standard slot.
+    ///
+    /// The marker goes first: failing to remove it throws, as agy then still reads the
+    /// unified slot. Once it is gone agy no longer reads the rest (keychain item, file
+    /// mirrors), so failing to remove those does not throw; they are returned as
+    /// leftovers for the caller to report. Missing pieces are fine.
+    public static func clearUnifiedSlot() throws -> [String] {
         try removeIfPresent(agyUnifiedFlagURL)
-        try keychain.delete(service: agyService, account: agyUnifiedAccount)
-        try removeIfPresent(agyUnifiedFileURL)
-        try removeIfPresent(agyLegacyFileURL)
+        var leftovers: [String] = []
+        do {
+            try keychain.delete(service: agyService, account: agyUnifiedAccount)
+        } catch {
+            leftovers.append("keychain item \(agyService)/\(agyUnifiedAccount): \(error)")
+        }
+        for url in [agyUnifiedFileURL, agyLegacyFileURL] {
+            do {
+                try removeIfPresent(url)
+            } catch {
+                leftovers.append("\(url.path): \(error.localizedDescription)")
+            }
+        }
+        return leftovers
+    }
+
+    /// What to tell the user about leftovers from `clearUnifiedSlot`, if any.
+    public static func leftoverWarning(_ leftovers: [String]) -> String? {
+        guard !leftovers.isEmpty else { return nil }
+        return "agy no longer uses its old unified session, but some of it could not be removed: "
+            + leftovers.joined(separator: "; ")
     }
 
     static func removeIfPresent(_ url: URL) throws {
@@ -260,15 +326,33 @@ public enum Store {
         }
     }
 
-    /// Writes the standard slot and clears the unified one, so agy (1.5.30+ included)
-    /// starts as `email`.
-    public static func writeSlot(email: String, token: OAuthToken) throws {
+    /// A switch that took effect: agy starts as `email`.
+    public struct SwitchOutcome: Equatable, Sendable {
+        public var email: String
+        /// Pieces of agy's old unified session that could not be removed after agy
+        /// had already moved to `email` (see `clearUnifiedSlot`).
+        public var leftovers: [String]
+
+        public init(email: String, leftovers: [String] = []) {
+            self.email = email
+            self.leftovers = leftovers
+        }
+
+        /// What to tell the user about `leftovers`, if anything.
+        public var warning: String? { Store.leftoverWarning(leftovers) }
+    }
+
+    /// Writes the standard slot, then clears the unified one, so agy (1.5.30+
+    /// included) starts as `email`. Throws when agy would not start as `email`
+    /// (writing the standard slot or removing the unified marker failed); leftovers
+    /// that could not be cleaned up after that are returned instead.
+    public static func writeSlot(email: String, token: OAuthToken) throws -> SwitchOutcome {
         var id = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, id.count, &id)
         let slot = AgySlot(token: token, authMethod: "consumer", idTokenEmail: email, writerID: base64URL(Data(id)))
         let data = try JSONEncoder().encode(slot)
         try keychain.set(service: agyService, account: agyAccount, value: String(decoding: data, as: UTF8.self))
-        try clearUnifiedSlot()
+        return SwitchOutcome(email: email, leftovers: try clearUnifiedSlot())
     }
 
     /// Saves the account agy is signed in with right now.
@@ -293,16 +377,100 @@ public enum Store {
         return email
     }
 
-    /// Makes `email` agy's account for its next launch and remembers the choice.
-    public static func switchTo(email: String) async throws {
-        let t: OAuthToken
-        if let f = freshTokenOverride {
-            t = try await f(email)
-        } else {
-            t = try await OAuth.freshToken(for: email)
-        }
-        try writeSlot(email: email, token: t)
+    /// Makes `email` agy's account for its next launch and remembers the choice (a
+    /// switch the user asked for: it overrides whatever agy uses now).
+    ///
+    /// Throws when agy would not start as `email`; the choice then stays as it was.
+    /// Once agy does start as `email`, the choice follows even when leftovers of the
+    /// old unified session could not be removed (see `SwitchOutcome.warning`).
+    public static func switchTo(email: String) async throws -> SwitchOutcome {
+        try commitSwitch(email: email, token: try await refreshedToken(for: email))
+    }
+
+    static func refreshedToken(for email: String) async throws -> OAuthToken {
+        if let f = freshTokenOverride { return try await f(email) }
+        return try await OAuth.freshToken(for: email)
+    }
+
+    /// Writes the slot and the choice together, so they never point at different accounts.
+    static func commitSwitch(email: String, token: OAuthToken) throws -> SwitchOutcome {
+        let outcome = try writeSlot(email: email, token: token)
         try setPinned(email)
+        return outcome
+    }
+
+    // MARK: automatic repairs
+
+    /// The saved account the pin names, if any.
+    static func savedAccount(matching pin: String?) -> String? {
+        guard let pin else { return nil }
+        return ((try? accounts()) ?? []).first { $0.email.caseInsensitiveCompare(pin) == .orderedSame }?.email
+    }
+
+    /// Whether agy's slot and the choice are still as they were seen before a repair.
+    static func isUnchanged(slot observed: SlotState, pin pinWas: String?) -> Bool {
+        slotState() == observed && pinned() == pinWas
+    }
+
+    /// How an automatic restore of the chosen account ended.
+    public enum RestoreOutcome: Equatable, Sendable {
+        /// agy starts as the chosen account again.
+        case restored(SwitchOutcome)
+        /// agy's slot or the choice changed while the token was refreshed (a sign-in
+        /// in agy, a switch elsewhere): left the newer state alone.
+        case superseded
+        /// The refresh or the write failed with nothing else changed; try again later.
+        case failed(String)
+    }
+
+    /// Puts the chosen account `pin` back without overriding anything newer: after the
+    /// token refresh (which may take a while) and before writing anything, it checks
+    /// that agy's slot still reads as `observed` and the choice is still `pinWas`,
+    /// and otherwise gives up. A failed refresh is only reported as `.failed` while
+    /// nothing changed either.
+    public static func restorePinnedIfUnchanged(_ pin: String, observed: SlotState, pinWas: String?) async -> RestoreOutcome {
+        let token: OAuthToken
+        do {
+            token = try await refreshedToken(for: pin)
+        } catch {
+            return isUnchanged(slot: observed, pin: pinWas) ? .failed("\(error)") : .superseded
+        }
+        guard isUnchanged(slot: observed, pin: pinWas) else { return .superseded }
+        do {
+            return .restored(try commitSwitch(email: pin, token: token))
+        } catch {
+            return .failed("\(error)")
+        }
+    }
+
+    /// What `autoRepairPinnedIfMissing` found or did.
+    public enum AutoRepair: Equatable, Sendable {
+        /// agy has a usable account, or is plainly signed out (no unified marker).
+        case notNeeded
+        /// agy's slot could not be read; left as it is.
+        case unreadable(String)
+        /// The marker points at nothing, but no saved account is chosen to put back.
+        case noPin
+        /// Tried to put the chosen account back.
+        case attempted(RestoreOutcome)
+    }
+
+    /// For the menu bar app: when agy's unified-session marker is confirmed to point at
+    /// nothing (`.missing(unifiedFlag: true)`), puts the chosen account back. An
+    /// unreadable slot is never touched.
+    public static func autoRepairPinnedIfMissing() async -> AutoRepair {
+        let observed = slotState()
+        switch observed {
+        case .signedIn, .missing(unifiedFlag: false):
+            return .notNeeded
+        case .unreadable(let reason, _):
+            return .unreadable(reason)
+        case .missing(unifiedFlag: true):
+            break
+        }
+        let pinWas = pinned()
+        guard let pin = savedAccount(matching: pinWas) else { return .noPin }
+        return .attempted(await restorePinnedIfUnchanged(pin, observed: observed, pinWas: pinWas))
     }
 
     /// What `ensureSlotReadyForLaunch` changed.
@@ -310,33 +478,50 @@ public enum Store {
         /// agy already had a usable account.
         case none
         /// Switched to the chosen (pinned) account.
-        case switchedToPin(String)
+        case switchedToPin(SwitchOutcome)
         /// Removed a unified-session marker that pointed at nothing; agy goes back to
-        /// the standard slot's account. `pinError` says why the pinned account was not used.
-        case restoredStandardSlot(email: String?, pinError: String?)
+        /// the standard slot's account. `pinError` says why the pinned account was not
+        /// used; `leftovers` as in `clearUnifiedSlot`.
+        case restoredStandardSlot(email: String, pinError: String?, leftovers: [String])
         /// Nothing to switch to; agy will ask to sign in.
         case unresolved
+        /// agy's slot could not be read (the reason); left as it is.
+        case leftUnreadable(String)
+        /// agy's slot or the choice changed during the repair; left the newer state alone.
+        case superseded
     }
 
-    /// Before starting agy: when agy would ask to sign in (no usable slot, e.g. a
-    /// unified-session marker left without its keychain item), switch to the chosen
-    /// account, or else bring back a usable standard slot. Leaves a usable slot alone.
-    @discardableResult
+    /// Before starting agy: when agy would ask to sign in (its slot is confirmed
+    /// missing, e.g. a unified-session marker left without its keychain item), switch
+    /// to the chosen account, or else bring back a usable standard slot. Leaves a
+    /// usable or unreadable slot alone, and gives up when the slot or the choice
+    /// changes meanwhile.
     public static func ensureSlotReadyForLaunch() async throws -> LaunchRepair {
-        if slotEmail() != nil { return .none }
+        let observed = slotState()
+        switch observed {
+        case .signedIn:
+            return .none
+        case .unreadable(let reason, _):
+            return .leftUnreadable(reason)
+        case .missing:
+            break
+        }
+        let pinWas = pinned()
         var pinError: String?
-        if let pin = pinned(),
-           let acc = ((try? accounts()) ?? []).first(where: { $0.email.caseInsensitiveCompare(pin) == .orderedSame }) {
-            do {
-                try await switchTo(email: acc.email)
-                return .switchedToPin(acc.email)
-            } catch {
-                pinError = "\(error)"
+        if let pin = savedAccount(matching: pinWas) {
+            switch await restorePinnedIfUnchanged(pin, observed: observed, pinWas: pinWas) {
+            case .restored(let outcome): return .switchedToPin(outcome)
+            case .superseded: return .superseded
+            case .failed(let e): pinError = e
             }
         }
-        if isUnifiedSessionActive, let s = try? readStandardSlot(), let e = s.idTokenEmail, !e.isEmpty {
-            try clearUnifiedSlot()
-            return .restoredStandardSlot(email: e, pinError: pinError)
+        // Last resort under a dangling marker: hand agy back its standard slot. Checked
+        // again right before removing anything, as a sign-in may have just completed.
+        guard isUnchanged(slot: observed, pin: pinWas) else { return .superseded }
+        if case .missing(unifiedFlag: true) = observed,
+           let e = (try? readStandardSlot())?.idTokenEmail, !e.isEmpty {
+            let leftovers = try clearUnifiedSlot()
+            return .restoredStandardSlot(email: e, pinError: pinError, leftovers: leftovers)
         }
         if let pinError { throw AgyxError.failed(pinError) }
         return .unresolved

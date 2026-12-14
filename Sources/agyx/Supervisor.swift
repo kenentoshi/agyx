@@ -141,13 +141,19 @@ enum Supervisor {
             switch try await Store.ensureSlotReadyForLaunch() {
             case .none:
                 break
-            case .switchedToPin(let e):
-                warn("agy had no usable sign-in; switched it to \(e)")
-            case .restoredStandardSlot(let e, let pinError):
+            case .switchedToPin(let outcome):
+                warn("agy had no usable sign-in; switched it to \(outcome.email)")
+                if let w = outcome.warning { warn(w) }
+            case .restoredStandardSlot(let e, let pinError, let leftovers):
                 if let pinError { warn("switching to the chosen account failed: \(pinError)") }
-                warn("removed agy's dangling unified-session marker; agy starts as \(e ?? "its saved account")")
+                warn("removed agy's dangling unified-session marker; agy starts as \(e)")
+                if let w = Store.leftoverWarning(leftovers) { warn(w) }
             case .unresolved:
                 break  // Nothing chosen to switch to; agy shows its own sign-in.
+            case .leftUnreadable(let reason):
+                warn("could not read agy's sign-in, so left it as it is: \(reason)")
+            case .superseded:
+                warn("agy's sign-in changed while preparing it; left the new one as it is")
             }
         } catch {
             warn("could not prepare agy's sign-in: \(error)")
@@ -198,7 +204,7 @@ enum Supervisor {
             if haveTTY { tcsetattr(STDIN_FILENO, TCSANOW, &saved) }
             FileHandle.standardError.write(Data("\u{1b}[?1049l\u{1b}[?25h\u{1b}[?2004l\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\r\n".utf8))
             do {
-                try await Store.switchTo(email: req.email)
+                if let w = try await Store.switchTo(email: req.email).warning { warn(w) }
             } catch {
                 FileHandle.standardError.write(Data("agyx: switching to \(req.email) failed: \(error)\n".utf8))
             }
@@ -219,7 +225,7 @@ enum Supervisor {
         guard let sup = env[envKey].flatMap(Int32.init), kill(sup, 0) == 0,
               let infoData = try? Data(contentsOf: infoURL(sup)),
               let info = try? JSONDecoder().decode(RunInfo.self, from: infoData) else {
-            try await Store.switchTo(email: a.email)
+            if let w = try await Store.switchTo(email: a.email).warning { warn(w) }
             var msg = "Switched agy's account to \(a.email) for new sessions. This session was not started through agyx, so it cannot restart itself."
             if let conversation {
                 msg += " To continue this conversation as \(a.email): exit agy, then run `agy --conversation=\(conversation)`."
@@ -233,7 +239,7 @@ enum Supervisor {
             return
         }
         // Switch now as well, so the account is in place even if the restart is interrupted.
-        try await Store.switchTo(email: a.email)
+        if let w = try await Store.switchTo(email: a.email).warning { warn(w) }
         let req = Request(email: a.email, conversation: conversation, delay: delay)
         try JSONEncoder().encode(req).write(to: requestURL(sup), options: .atomic)
         guard kill(sup, SIGUSR1) == 0 else { throw AgyxError.failed("could not signal the agyx supervisor (pid \(sup))") }

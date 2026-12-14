@@ -42,7 +42,9 @@ struct UnifiedSlotTests {
             try sb.putUnifiedSession("old@x.com")
             #expect(Store.isUnifiedSessionActive)
 
-            try Store.writeSlot(email: "new@x.com", token: Sandbox.token("new"))
+            let outcome = try Store.writeSlot(email: "new@x.com", token: Sandbox.token("new"))
+            #expect(outcome == Store.SwitchOutcome(email: "new@x.com"))
+            #expect(outcome.warning == nil)
 
             #expect(!Store.isUnifiedSessionActive)
             #expect(!sb.exists(Store.agyUnifiedFlagURL))
@@ -59,9 +61,9 @@ struct UnifiedSlotTests {
 
     @Test func clearUnifiedSlotIgnoresMissingPieces() async throws {
         try await Sandbox.run { sb in
-            try Store.clearUnifiedSlot()
+            #expect(try Store.clearUnifiedSlot().isEmpty)
             try sb.touch(Store.agyUnifiedFlagURL)
-            try Store.clearUnifiedSlot()
+            #expect(try Store.clearUnifiedSlot().isEmpty)
             #expect(!Store.isUnifiedSessionActive)
         }
     }
@@ -184,7 +186,7 @@ struct UnifiedSlotTests {
             try Store.setPinned("pin@x.com")
             // No freshTokenOverride: the saved token is fresh, so no network is used.
             let r = try await Store.ensureSlotReadyForLaunch()
-            #expect(r == .switchedToPin("pin@x.com"))
+            #expect(r == .switchedToPin(Store.SwitchOutcome(email: "pin@x.com")))
             #expect(!Store.isUnifiedSessionActive)
             #expect(Store.slotEmail() == "pin@x.com")
             #expect(try Store.readStandardSlot().token.accessToken == "at-saved-pin@x.com")
@@ -196,7 +198,7 @@ struct UnifiedSlotTests {
             try sb.saveAccount("pin@x.com")
             try Store.setPinned("pin@x.com")
             let r = try await Store.ensureSlotReadyForLaunch()
-            #expect(r == .switchedToPin("pin@x.com"))
+            #expect(r == .switchedToPin(Store.SwitchOutcome(email: "pin@x.com")))
             #expect(Store.slotEmail() == "pin@x.com")
         }
     }
@@ -207,7 +209,7 @@ struct UnifiedSlotTests {
             try sb.touch(Store.agyUnifiedFlagURL)
             try sb.touch(Store.agyUnifiedFileURL)
             let r = try await Store.ensureSlotReadyForLaunch()
-            #expect(r == .restoredStandardSlot(email: "std@x.com", pinError: nil))
+            #expect(r == .restoredStandardSlot(email: "std@x.com", pinError: nil, leftovers: []))
             #expect(!Store.isUnifiedSessionActive)
             #expect(!sb.exists(Store.agyUnifiedFileURL))
             #expect(Store.slotEmail() == "std@x.com")
@@ -220,7 +222,7 @@ struct UnifiedSlotTests {
             try sb.touch(Store.agyUnifiedFlagURL)
             try Store.setPinned("gone@x.com")
             let r = try await Store.ensureSlotReadyForLaunch()
-            #expect(r == .restoredStandardSlot(email: "std@x.com", pinError: nil))
+            #expect(r == .restoredStandardSlot(email: "std@x.com", pinError: nil, leftovers: []))
             #expect(Store.slotEmail() == "std@x.com")
         }
     }
@@ -233,7 +235,7 @@ struct UnifiedSlotTests {
             try Store.setPinned("pin@x.com")
             Store.freshTokenOverride = { _ in throw AgyxError.failed("offline") }
             let r = try await Store.ensureSlotReadyForLaunch()
-            #expect(r == .restoredStandardSlot(email: "std@x.com", pinError: "offline"))
+            #expect(r == .restoredStandardSlot(email: "std@x.com", pinError: "offline", leftovers: []))
             #expect(Store.slotEmail() == "std@x.com")
         }
     }
@@ -310,7 +312,7 @@ struct UnifiedSlotTests {
             try sb.putUnifiedSession("uni@x.com")
             try sb.saveAccount("a@x.com")
             let before = Store.slotStamps()
-            try await Store.switchTo(email: "a@x.com")
+            #expect(try await Store.switchTo(email: "a@x.com").leftovers.isEmpty)
             let after = Store.slotStamps()
             #expect(!after.unifiedSession)
             #expect(after != before)

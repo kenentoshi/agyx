@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var slotStamp: Store.SlotStamps?
     /// Last unified-session account Agyx could not import, so it is logged once.
     private var unifiedNotice: String?
+    /// Puts the chosen account back under a dangling unified-session marker.
+    private let danglingRepair = DanglingMarkerRepairer()
+    /// Last repair problem logged, so a repeating one is logged once.
+    private var repairNotice: String?
     private var lastUpdated: Date?
     private var loading = false
     private var busy: String?
@@ -51,6 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.togglePopover() }
         }
         Task { await usageLoop() }
+        // A marker left dangling before launch is not a change watchLoop would see:
+        // check once now (the stamps above stay the baseline for sign-in detection).
+        Task { await repairDanglingMarker() }
         Task { await watchLoop() }
 
         Updater.shared.isIdle = { [weak self] in
@@ -107,60 +114,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///   account is imported (so its sign-in is captured) but the choice stays, and
     ///   the chosen account is put back so new sessions keep starting as it.
     /// - A unified marker without its keychain item would make agy ask to sign in: the
-    ///   chosen account is put back, which also removes the marker.
+    ///   chosen account is put back (which also removes the marker) by
+    ///   `repairDanglingMarker`, checked on every poll, not only when the stamps change,
+    ///   and retried with back-off when it fails.
+    /// - Automatic restores never override a sign-in or switch that completes while
+    ///   the token is refreshed, and never touch a slot that cannot be read.
     private func watchLoop() async {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(8))
             let stamp = await Task.detached { Store.slotStamps() }.value
-            guard stamp != slotStamp else { continue }
-            let newSignIn = stamp.isNewSignIn(since: slotStamp)
-            slotStamp = stamp
-            let email = await Task.detached { Store.slotEmail() }.value
-            slotEmail = email
-            reloadAccounts()
-            if let email, !isSaved(email) {
-                if stamp.unifiedSession {
-                    if unifiedNotice?.caseInsensitiveCompare(email) != .orderedSame {
-                        unifiedNotice = email
-                        NSLog("agyx: agy signed in as \(email) through its unified session, which agyx cannot import; run `agyx add --hint \(email)` to add it")
-                    }
-                } else {
-                    do {
-                        try Store.importSlot(alias: nil)
-                        reloadAccounts()
-                        NSLog("agyx: imported \(email) from agy (\(newSignIn ? "new sign-in" : "token refresh"))")
-                        Task { await refreshUsage() }
-                    } catch {
-                        NSLog("agyx: importing \(email) failed: \(error)")
-                    }
-                }
-                if newSignIn {
-                    if isSaved(email) { try? Store.setPinned(email) }
-                    render()
-                    continue
-                }
-            }
-            if keepPinned, let pin = Store.pinned(), isSaved(pin) {
-                let dangling = stamp.unifiedSession && email == nil
-                let drifted = email.map { $0.caseInsensitiveCompare(pin) != .orderedSame } ?? false
-                if drifted, newSignIn, let email {
-                    // Signed in again on purpose with another saved account: follow it.
-                    try? Store.setPinned(email)
-                } else if dangling || drifted {
-                    do {
-                        try await Store.switchTo(email: pin)
-                        slotEmail = pin
-                        slotStamp = await Task.detached { Store.slotStamps() }.value
-                        NSLog(dangling
-                              ? "agyx: agy's unified-session marker had no credential; restored \(pin)"
-                              : "agyx: agy's credential changed to \(email ?? "?"); restored \(pin)")
-                    } catch {
-                        NSLog("agyx: restoring \(pin) failed: \(error)")
-                    }
-                }
-            }
-            render()
+            if stamp != slotStamp { await slotChanged(to: stamp) }
+            await repairDanglingMarker()
         }
+    }
+
+    private func slotChanged(to stamp: Store.SlotStamps) async {
+        let newSignIn = stamp.isNewSignIn(since: slotStamp)
+        slotStamp = stamp
+        let state = await Task.detached { Store.slotState() }.value
+        let email = state.email
+        slotEmail = email
+        reloadAccounts()
+        defer { render() }
+        if let email, !isSaved(email) {
+            if stamp.unifiedSession {
+                if unifiedNotice?.caseInsensitiveCompare(email) != .orderedSame {
+                    unifiedNotice = email
+                    NSLog("agyx: agy signed in as \(email) through its unified session, which agyx cannot import; run `agyx add --hint \(email)` to add it")
+                }
+            } else {
+                do {
+                    try Store.importSlot(alias: nil)
+                    reloadAccounts()
+                    NSLog("agyx: imported \(email) from agy (\(newSignIn ? "new sign-in" : "token refresh"))")
+                    Task { await refreshUsage() }
+                } catch {
+                    NSLog("agyx: importing \(email) failed: \(error)")
+                }
+            }
+            if newSignIn {
+                if isSaved(email) { try? Store.setPinned(email) }
+                return
+            }
+        }
+        guard keepPinned, let pinWas = Store.pinned(), isSaved(pinWas),
+              let email, email.caseInsensitiveCompare(pinWas) != .orderedSame else { return }
+        if newSignIn {
+            // Signed in again on purpose with another saved account: follow it.
+            try? Store.setPinned(email)
+            return
+        }
+        // A running agy session refreshed another account's token into the slot.
+        let pin = pinWas
+        switch await Task.detached(operation: { await Store.restorePinnedIfUnchanged(pin, observed: state, pinWas: pin) }).value {
+        case .restored(let outcome):
+            await restored(outcome, because: "agy's credential changed to \(email)")
+        case .superseded:
+            NSLog("agyx: agy's credential changed while restoring \(pin); left the new one")
+        case .failed(let error):
+            NSLog("agyx: restoring \(pin) failed: \(error)")
+        }
+    }
+
+    /// Checks for a unified-session marker without its credential (agy would ask to
+    /// sign in) and puts the chosen account back; see `DanglingMarkerRepairer`.
+    private func repairDanglingMarker() async {
+        guard keepPinned, let result = await danglingRepair.check() else { return }
+        let notice: String?
+        switch result {
+        case .notNeeded:
+            notice = nil
+        case .attempted(.restored(let outcome)):
+            await restored(outcome, because: "agy's unified-session marker had no credential")
+            notice = nil
+        case .attempted(.superseded):
+            notice = "agy's sign-in changed while restoring the chosen account; left the new one"
+        case .attempted(.failed(let error)):
+            notice = "restoring the chosen account under agy's dangling unified-session marker failed (retrying): \(error)"
+        case .unreadable(let reason):
+            notice = "could not read agy's sign-in, so left it as it is (retrying): \(reason)"
+        case .noPin:
+            notice = "agy's unified-session marker has no credential and no saved account is chosen; agy will ask to sign in"
+        }
+        if let notice, notice != repairNotice { NSLog("agyx: \(notice)") }
+        repairNotice = notice
+        render()
+    }
+
+    private func restored(_ outcome: Store.SwitchOutcome, because reason: String) async {
+        slotEmail = outcome.email
+        slotStamp = await Task.detached { Store.slotStamps() }.value
+        NSLog("agyx: \(reason); restored \(outcome.email)")
+        if let w = outcome.warning { NSLog("agyx: \(w)") }
     }
 
     private func isSaved(_ email: String) -> Bool {
@@ -486,7 +531,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func switchTo(_ email: String) {
         Task {
             do {
-                try await Store.switchTo(email: email)
+                let outcome = try await Store.switchTo(email: email)
+                if let w = outcome.warning { NSLog("agyx: \(w)") }
                 slotEmail = email
                 slotStamp = await Task.detached { Store.slotStamps() }.value
                 render()
@@ -642,6 +688,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePinned() {
         keepPinned.toggle()
+        guard keepPinned else { return }
+        // Turned on: check for a dangling marker now rather than at the next change.
+        danglingRepair.resetBackoff()
+        Task { await repairDanglingMarker() }
     }
 
     @objc private func refreshNow() {
