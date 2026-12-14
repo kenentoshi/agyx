@@ -139,7 +139,8 @@ enum Supervisor {
             guard rc == 0 else { fail("start agy: \(String(cString: strerror(rc)))") }
 
             Sessions.started(RunInfo(pid: me, child: pid, email: email, cwd: cwd, hcTerminalId: terminal,
-                                     startedAt: Date(), conversation: conversation), in: coordinator)
+                                     startedAt: Date(), conversation: conversation,
+                                     protocolVersion: RunInfo.currentProtocolVersion), in: coordinator)
 
             var status: Int32 = 0
             while waitpid(pid, &status, 0) < 0 && errno == EINTR {}

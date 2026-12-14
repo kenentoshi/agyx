@@ -20,9 +20,15 @@ public struct RunInfo: Codable, Sendable, Equatable {
     public var startedAt: Date?
     /// The conversation agy was started on: an explicit flag, or the one a restart resumed.
     public var conversation: String?
+    /// How the supervisor handles restart requests; nil from an agyx before 2.
+    public var protocolVersion: Int?
+
+    /// What this agyx's supervisor writes. 2: it shows the gap between two agy processes
+    /// (child 0) and carries out a request only for the agy it names.
+    public static let currentProtocolVersion = 2
 
     public init(pid: Int32, child: Int32, email: String?, cwd: String, hcTerminalId: String? = nil,
-                startedAt: Date? = nil, conversation: String? = nil) {
+                startedAt: Date? = nil, conversation: String? = nil, protocolVersion: Int? = nil) {
         self.pid = pid
         self.child = child
         self.email = email
@@ -30,10 +36,11 @@ public struct RunInfo: Codable, Sendable, Equatable {
         self.hcTerminalId = hcTerminalId
         self.startedAt = startedAt
         self.conversation = conversation
+        self.protocolVersion = protocolVersion
     }
 
     enum CodingKeys: String, CodingKey {
-        case pid, child, email, cwd, hcTerminalId, startedAt, conversation
+        case pid, child, email, cwd, hcTerminalId, startedAt, conversation, protocolVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -47,6 +54,8 @@ public struct RunInfo: Codable, Sendable, Equatable {
         // to lose the record.
         startedAt = (try? c.decodeIfPresent(String.self, forKey: .startedAt))?.flatMap(RFC3339.parse)
         conversation = try c.decodeIfPresent(String.self, forKey: .conversation).flatMap(nonEmpty)
+        // A value that does not parse counts as an older supervisor, not a lost record.
+        protocolVersion = (try? c.decodeIfPresent(Int.self, forKey: .protocolVersion)) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -58,10 +67,19 @@ public struct RunInfo: Codable, Sendable, Equatable {
         try c.encodeIfPresent(hcTerminalId, forKey: .hcTerminalId)
         try c.encodeIfPresent(startedAt.map(RFC3339.format), forKey: .startedAt)
         try c.encodeIfPresent(conversation, forKey: .conversation)
+        try c.encodeIfPresent(protocolVersion, forKey: .protocolVersion)
     }
 
     /// Between two agy processes: the old one has exited, the new one is not started yet.
     public var isRestarting: Bool { child <= 0 }
+
+    /// Whether `agyx restart --pid/--terminal` may ask this supervisor to restart agy.
+    /// An older one keeps showing the agy it has stopped while it switches, and later
+    /// carries out a request left for that agy on whichever agy runs then.
+    public var supportsExternalRestart: Bool { (protocolVersion ?? 1) >= 2 }
+
+    /// "terminal ID (pid PID)", or "pid PID" outside Herdr.
+    public var label: String { Sessions.label(pid: pid, terminal: hcTerminalId) }
 }
 
 /// What `agyx restart` asks a supervisor to do: ~/.config/agyx/run/<pid>.restart.json.
@@ -93,23 +111,30 @@ public struct RestartRequest: Codable, Sendable, Equatable {
 /// A supervisor as `agyx restart` first found it: which process it is, and which agy
 /// it ran. Checked again after every wait, so a session that restarted or ended
 /// meanwhile, or a pid that now belongs to another process, is never acted on.
+///
+/// Only `Sessions.stamp` makes one, and only of a supervisor whose start time could be
+/// read and that runs an agy: a session whose identity cannot be checked again is
+/// never restarted.
 public struct SessionStamp: Sendable, Equatable {
-    public var pid: Int32
-    /// When the supervisor process started; nil when that could not be read.
-    public var started: Date?
-    /// The agy process it ran.
-    public var child: Int32
-    public var hcTerminalId: String?
+    public let pid: Int32
+    /// When the supervisor process started.
+    public let supervisorStarted: Date
+    /// The agy process it ran (> 0).
+    public let child: Int32
+    /// When that agy process started; nil when that could not be read.
+    public let childStarted: Date?
+    public let hcTerminalId: String?
 
-    public init(pid: Int32, started: Date?, child: Int32, hcTerminalId: String?) {
+    fileprivate init(pid: Int32, supervisorStarted: Date, child: Int32, childStarted: Date?, hcTerminalId: String?) {
         self.pid = pid
-        self.started = started
+        self.supervisorStarted = supervisorStarted
         self.child = child
+        self.childStarted = childStarted
         self.hcTerminalId = hcTerminalId
     }
 
     /// "terminal ID (pid PID)", or "pid PID" outside Herdr.
-    public var label: String { hcTerminalId.map { "terminal \($0) (pid \(pid))" } ?? "pid \(pid)" }
+    public var label: String { Sessions.label(pid: pid, terminal: hcTerminalId) }
 }
 
 /// A running `agyx start` session, as `agyx ps` shows it.
@@ -122,9 +147,12 @@ public struct Session: Encodable, Sendable, Equatable {
     public var conversationId: String?
     public var cwd: String
     public var startedAt: Date?
+    /// Whether `agyx restart --pid/--terminal` works for it; false for a session started
+    /// by an older agyx, which has to be restarted once with this one first.
+    public var externalRestartSupported: Bool
 
     public init(pid: Int32, child: Int32, email: String?, alias: String?, hcTerminalId: String?,
-                conversationId: String?, cwd: String, startedAt: Date?) {
+                conversationId: String?, cwd: String, startedAt: Date?, externalRestartSupported: Bool) {
         self.pid = pid
         self.child = child
         self.email = email
@@ -133,10 +161,11 @@ public struct Session: Encodable, Sendable, Equatable {
         self.conversationId = conversationId
         self.cwd = cwd
         self.startedAt = startedAt
+        self.externalRestartSupported = externalRestartSupported
     }
 
     enum CodingKeys: String, CodingKey {
-        case pid, child, email, alias, hcTerminalId, conversationId, cwd, startedAt
+        case pid, child, email, alias, hcTerminalId, conversationId, cwd, startedAt, externalRestartSupported
     }
 
     /// Every key is always present (null when unknown), so callers need no guessing.
@@ -150,6 +179,7 @@ public struct Session: Encodable, Sendable, Equatable {
         try c.encode(conversationId, forKey: .conversationId)
         try c.encode(cwd, forKey: .cwd)
         try c.encode(startedAt.map(RFC3339.format), forKey: .startedAt)
+        try c.encode(externalRestartSupported, forKey: .externalRestartSupported)
     }
 }
 
@@ -223,32 +253,61 @@ public enum Sessions {
         return try body()
     }
 
-    static func restarting(_ stamp: SessionStamp) -> AgyxError {
-        .failed("the session in \(stamp.label) is already restarting; wait until it has (see `agyx ps`)")
+    /// "terminal ID (pid PID)", or "pid PID" outside Herdr.
+    static func label(pid: Int32, terminal: String?) -> String {
+        terminal.map { "terminal \($0) (pid \(pid))" } ?? "pid \(pid)"
     }
 
-    /// Stamps a supervisor's record as `agyx restart` finds it; throws while the
-    /// supervisor is between two agy processes.
+    static func restarting(_ label: String) -> AgyxError {
+        .failed("the session in \(label) is already restarting; wait until it has (see `agyx ps`)")
+    }
+
+    static func ended(_ label: String) -> AgyxError {
+        .failed("the session in \(label) has ended")
+    }
+
+    static func reused(_ pid: Int32, _ label: String) -> AgyxError {
+        .failed("pid \(pid) is no longer the session in \(label): it ended and its pid was reused")
+    }
+
+    /// Throws unless agy `child` still runs, and, when `started` is known, is still the
+    /// process that started then (not a reused pid).
+    static func requireRunning(child: Int32, started: Date?, in label: String) throws {
+        guard processes.liveness(of: child) == .alive,
+              started.map({ processes.startTime(of: child) == $0 }) ?? true else {
+            throw AgyxError.failed("agy (pid \(child)) in the session in \(label) is no longer running; the session is restarting or has ended (see `agyx ps`)")
+        }
+    }
+
+    /// Stamps a supervisor's record as `agyx restart` finds it. Throws when the
+    /// supervisor's identity cannot be checked (its start time cannot be read, or it
+    /// started after its record was last written: the pid was reused), while it is
+    /// between two agy processes, and when the agy its record names no longer runs.
     public static func stamp(_ info: RunInfo) throws -> SessionStamp {
-        let stamp = SessionStamp(pid: info.pid, started: processes.startTime(of: info.pid), child: info.child,
-                                 hcTerminalId: info.hcTerminalId)
-        guard !info.isRestarting else { throw restarting(stamp) }
-        return stamp
+        let label = info.label
+        guard let started = processes.startTime(of: info.pid) else {
+            throw AgyxError.failed("cannot verify process identity for the agyx supervisor in \(label)")
+        }
+        guard let written = recordWritten(info.pid) else { throw ended(label) }
+        guard !isNewer(started, than: written) else { throw reused(info.pid, label) }
+        guard !info.isRestarting else { throw restarting(label) }
+        try requireRunning(child: info.child, started: nil, in: label)
+        return SessionStamp(pid: info.pid, supervisorStarted: started, child: info.child,
+                            childStarted: processes.startTime(of: info.child), hcTerminalId: info.hcTerminalId)
     }
 
     /// The supervisor's record, when it still runs as the process `stamp` was taken of
-    /// (same start time) and runs the same agy; throws otherwise.
+    /// (same start time) and runs the same agy, which still runs; throws otherwise.
     public static func verify(_ stamp: SessionStamp) throws -> RunInfo {
-        guard let info = liveInfo(pid: stamp.pid) else {
-            throw AgyxError.failed("the session in \(stamp.label) has ended")
+        guard let info = liveInfo(pid: stamp.pid) else { throw ended(stamp.label) }
+        guard processes.startTime(of: stamp.pid) == stamp.supervisorStarted else {
+            throw reused(stamp.pid, stamp.label)
         }
-        guard processes.startTime(of: stamp.pid) == stamp.started else {
-            throw AgyxError.failed("pid \(stamp.pid) is no longer the session in \(stamp.label): it ended and its pid was reused")
-        }
-        guard !info.isRestarting else { throw restarting(stamp) }
+        guard !info.isRestarting else { throw restarting(stamp.label) }
         guard info.child == stamp.child else {
             throw AgyxError.failed("agy in the session in \(stamp.label) restarted meanwhile (pid \(stamp.child), now \(info.child))")
         }
+        try requireRunning(child: stamp.child, started: stamp.childStarted, in: stamp.label)
         return info
     }
 
@@ -270,7 +329,7 @@ public enum Sessions {
     /// `verify`, and refuses while a restart of the session's agy is already requested.
     public static func verifyIdle(_ stamp: SessionStamp) throws -> RunInfo {
         let info = try verify(stamp)
-        guard pending(for: stamp.pid, child: info.child) != .underWay else { throw restarting(stamp) }
+        guard pending(for: stamp.pid, child: info.child) != .underWay else { throw restarting(stamp.label) }
         return info
     }
 
@@ -291,7 +350,7 @@ public enum Sessions {
             switch pending(for: stamp.pid, child: info.child) {
             case .none: break
             case .stale: try? FileManager.default.removeItem(at: url)
-            case .underWay: throw restarting(stamp)
+            case .underWay: throw restarting(stamp.label)
             }
             let request = RestartRequest(email: email, conversation: conversation, delay: delay,
                                          requestId: UUID().uuidString, expectedChild: info.child)
@@ -397,15 +456,25 @@ public enum Sessions {
             return .skipped
         case .alive:
             // A supervisor killed with its terminal leaves its file behind, and its pid
-            // can be reused. The supervisor started before it last wrote the file; a
-            // process that started later is someone else.
-            if let started = processes.startTime(of: pid),
-               let written = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
-               started > written.addingTimeInterval(1) {
+            // can be reused. Listed when its start time cannot be read; `stamp` refuses
+            // to restart it then.
+            if let started = processes.startTime(of: pid), let written = recordWritten(pid),
+               isNewer(started, than: written) {
                 return .skipped
             }
             return .live(info)
         }
+    }
+
+    /// When supervisor `pid`'s record was last written.
+    static func recordWritten(_ pid: Int32) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: infoURL(pid).path))?[.modificationDate] as? Date
+    }
+
+    /// A supervisor starts before it last writes its record; a process that started
+    /// later (beyond the file system's one-second resolution) is someone else.
+    static func isNewer(_ started: Date, than written: Date) -> Bool {
+        started > written.addingTimeInterval(1)
     }
 
     static func removeRecord(_ pid: Int32) {
@@ -443,7 +512,8 @@ public enum Sessions {
             }
             return Session(pid: info.pid, child: info.child, email: info.email, alias: alias,
                            hcTerminalId: info.hcTerminalId, conversationId: ConversationResolver.resolve(info),
-                           cwd: info.cwd, startedAt: info.startedAt)
+                           cwd: info.cwd, startedAt: info.startedAt,
+                           externalRestartSupported: info.supportsExternalRestart)
         }
     }
 

@@ -11,13 +11,16 @@ update dialog and in the GitHub release. This project follows [Semantic Versioni
   conversation comes from agy's own log, the log file that agy process holds open for writing (so sessions started
   in the same second are told apart), else the conversation it was started on; a log is never matched by the time in
   its name, which may be another session's. Records of sessions that are gone are removed; ones that cannot be
-  checked are left alone.
+  checked are left alone. `externalRestartSupported` in `--json` is false for a session started by an older agyx.
 - `agyx restart ACCOUNT --terminal ID` (or `--pid PID`) switches another session from outside it, for example after
   it ran out of quota, and restarts its agy on that session's own conversation. A terminal running more than one
   agyx session, or `--pid` and `--terminal` naming different ones, is an error. The session is checked again after
   the quota check and after the switch: one that restarted agy, ended, or whose pid now belongs to another process
   is not switched for, or not signalled. When the switch took effect but the restart could not be requested, the
-  error says so, with the switch's own warning.
+  error says so, with the switch's own warning. A session started by an older `agyx start` is refused before the
+  switch: restart it once with this agyx first.
+- `agyx restart` (from inside or outside) does nothing at all for a session whose supervisor start time cannot be
+  read, as its pid could have been reused unnoticed, or whose agy is no longer running; `agyx ps` still lists it.
 - A session takes one restart at a time: while one is requested or under way (until the new agy has started),
   further `agyx restart` requests for it fail instead of replacing it, and a request for an agy that has already
   exited is dropped instead of being carried out when the next one exits.

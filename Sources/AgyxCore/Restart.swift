@@ -152,11 +152,15 @@ public enum Restart {
     /// and conversation. Unless `force`, a session that already runs as the account is
     /// left alone: no switch, no request, no signal.
     ///
+    /// A target must run a supervisor of this agyx (`RunInfo.supportsExternalRestart`),
+    /// and every session a supervisor whose identity can be checked (its start time
+    /// can be read) and a running agy; otherwise nothing is done at all.
+    ///
     /// The session is stamped as it is found and checked again after each wait: a
-    /// session that restarted agy, ended, or whose pid now belongs to another process
-    /// is never switched for (before the switch) or signalled (after it). Once the
-    /// switch took effect, a failure to restart the session says so, with the switch's
-    /// own warning, instead of hiding it.
+    /// session that restarted agy, ended, whose agy is no longer running, or whose pid
+    /// now belongs to another process is never switched for (before the switch) or
+    /// signalled (after it). Once the switch took effect, a failure to restart the
+    /// session says so, with the switch's own warning, instead of hiding it.
     public static func perform(_ o: Options, environment: [String: String],
                                usage: @Sendable ([String]) async -> [UsageResult] = { await API.usage(for: $0) }) async throws -> Outcome {
         let accounts = try Store.accounts()
@@ -165,6 +169,9 @@ public enum Restart {
         let current: String?
         if let target = o.target {
             let found = try Sessions.locate(target)
+            guard found.supportsExternalRestart else {
+                throw AgyxError.failed("the session in \(found.label) uses an older agyx supervisor; restart it once with the updated `agyx start` to enable external restarts; nothing was switched or restarted")
+            }
             info = found
             conversation = ConversationResolver.resolve(found)
             current = found.email
@@ -174,7 +181,12 @@ public enum Restart {
             conversation = own.conversation
             current = own.current
         }
-        let stamp = try info.map(Sessions.stamp)
+        let stamp: SessionStamp?
+        do {
+            stamp = try info.map(Sessions.stamp)
+        } catch {
+            throw AgyxError.failed("\(error); nothing was switched or restarted")
+        }
         let account = try await choose(o.selector, from: accounts, current: current, force: o.force, usage: usage)
         var outcome = Outcome(status: .switchedOnly, email: account.email, alias: account.alias, pid: info?.pid,
                               hcTerminalId: info?.hcTerminalId, conversationId: conversation, timing: o.timing, warning: nil)

@@ -94,7 +94,8 @@ struct ExternalRestartR2Tests {
         sb.processes.set(pid, .alive, started: Date().addingTimeInterval(-60))
         sb.processes.set(child, .alive)
         Sessions.started(RunInfo(pid: pid, child: child, email: Self.ea, cwd: "/w", hcTerminalId: "t1",
-                                 startedAt: Date(), conversation: ID.a), in: coordinator)
+                                 startedAt: Date(), conversation: ID.a,
+                                 protocolVersion: RunInfo.currentProtocolVersion), in: coordinator)
         return try Sessions.stamp(try #require(Sessions.liveInfo(pid: pid)))
     }
 
@@ -365,7 +366,9 @@ struct ExternalRestartR2Tests {
     @Test func sessionFoundRestartingIsRefusedAtOnce() async throws {
         try await Sandbox.run { sb in
             try X.accountsSaved(sb, Self.ea, Self.eb)
-            try Sessions.write(RunInfo(pid: 500, child: 0, email: Self.ea, cwd: "/w", hcTerminalId: "t1"))
+            // Only a supervisor of this agyx shows the gap between two agy (child 0).
+            try Sessions.write(RunInfo(pid: 500, child: 0, email: Self.ea, cwd: "/w", hcTerminalId: "t1",
+                                       protocolVersion: RunInfo.currentProtocolVersion))
             sb.processes.set(500, .alive, started: Date().addingTimeInterval(-60))
             let before = sb.snapshot()
             let asked = CallCounter()

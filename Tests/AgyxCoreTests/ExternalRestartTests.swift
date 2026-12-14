@@ -154,6 +154,14 @@ struct ExternalRestartTests {
         let info = try JSONDecoder().decode(RunInfo.self, from: Data(old.utf8))
         #expect(info == RunInfo(pid: 4242, child: 4243, email: Self.ea, cwd: "/w"))
         #expect(info.hcTerminalId == nil && info.startedAt == nil && info.conversation == nil)
+        #expect(info.protocolVersion == nil && !info.supportsExternalRestart)
+        for (json, version, supported) in [(#"{"pid":1,"child":2,"cwd":"/","protocolVersion":2}"#, 2, true),
+                                           (#"{"pid":1,"child":2,"cwd":"/","protocolVersion":3}"#, 3, true),
+                                           (#"{"pid":1,"child":2,"cwd":"/","protocolVersion":1}"#, 1, false),
+                                           (#"{"pid":1,"child":2,"cwd":"/","protocolVersion":"2"}"#, nil, false)] as [(String, Int?, Bool)] {
+            let r = try JSONDecoder().decode(RunInfo.self, from: Data(json.utf8))
+            #expect(r.pid == 1 && r.protocolVersion == version && r.supportsExternalRestart == supported, "\(json)")
+        }
         let noEmail = try JSONDecoder().decode(RunInfo.self, from: Data(#"{"pid":1,"child":2,"cwd":"/","hcTerminalId":""}"#.utf8))
         #expect(noEmail.email == nil && noEmail.hcTerminalId == nil)
         let oddStart = try JSONDecoder().decode(RunInfo.self, from: Data(#"{"pid":1,"child":2,"cwd":"/","startedAt":12345}"#.utf8))
@@ -161,7 +169,8 @@ struct ExternalRestartTests {
 
         // A full record survives a round trip, and an older agyx still reads it.
         let full = RunInfo(pid: 4242, child: 4243, email: Self.ea, cwd: "/w", hcTerminalId: "t3cx",
-                           startedAt: Date(timeIntervalSince1970: 1_797_000_000.25), conversation: ID.a)
+                           startedAt: Date(timeIntervalSince1970: 1_797_000_000.25), conversation: ID.a,
+                           protocolVersion: RunInfo.currentProtocolVersion)
         let data = try JSONEncoder().encode(full)
         #expect(try JSONDecoder().decode(RunInfo.self, from: data) == full)
         struct OlderRunInfo: Codable { var pid: Int32; var child: Int32; var email: String?; var cwd: String }
@@ -220,7 +229,8 @@ struct ExternalRestartTests {
             try Store.setAlias("work", for: Self.ea)
             let started = Date(timeIntervalSince1970: 1_797_000_000.5)
             try Sessions.write(RunInfo(pid: 400, child: 401, email: Self.ea.uppercased(), cwd: "/w",
-                                       hcTerminalId: "t3cx", startedAt: started, conversation: ID.a))
+                                       hcTerminalId: "t3cx", startedAt: started, conversation: ID.a,
+                                       protocolVersion: RunInfo.currentProtocolVersion))
             sb.processes.set(400, .alive)
             let log = Sessions.logDir.appendingPathComponent("cli-own.log")
             try FileManager.default.createDirectory(at: Sessions.logDir, withIntermediateDirectories: true)
@@ -232,13 +242,15 @@ struct ExternalRestartTests {
             let list = Sessions.list()
             #expect(list == [
                 Session(pid: 400, child: 401, email: Self.ea.uppercased(), alias: "work", hcTerminalId: "t3cx",
-                        conversationId: ID.b, cwd: "/w", startedAt: started),
+                        conversationId: ID.b, cwd: "/w", startedAt: started, externalRestartSupported: true),
                 Session(pid: 402, child: 403, email: nil, alias: nil, hcTerminalId: nil,
-                        conversationId: nil, cwd: "/x", startedAt: nil),
+                        conversationId: nil, cwd: "/x", startedAt: nil, externalRestartSupported: false),
             ])
             let json = try #require(JSONSerialization.jsonObject(with: Data(JSONOutput.string(list).utf8)) as? [[String: Any]])
-            let keys: Set<String> = ["pid", "child", "email", "alias", "hcTerminalId", "conversationId", "cwd", "startedAt"]
+            let keys: Set<String> = ["pid", "child", "email", "alias", "hcTerminalId", "conversationId", "cwd", "startedAt",
+                                     "externalRestartSupported"]
             #expect(json.allSatisfy { Set($0.keys) == keys })
+            #expect(json.map { $0["externalRestartSupported"] as? Bool } == [true, false])
             #expect(json[0]["conversationId"] as? String == ID.b)
             #expect((json[0]["startedAt"] as? String).flatMap(RFC3339.parse) == started)
             #expect(json[1]["alias"] is NSNull && json[1]["startedAt"] is NSNull && json[1]["hcTerminalId"] is NSNull)
@@ -442,13 +454,15 @@ struct ExternalRestartTests {
         }
     }
 
-    /// An `agyx start` session: its record, a live supervisor, and agy's log naming
+    /// An `agyx start` session: its record (as this agyx's supervisor writes it, unless
+    /// `protocolVersion` says otherwise), a live supervisor, and agy's log naming
     /// `logged` held open by the child.
     @discardableResult
     static func session(_ sb: Sandbox, pid: Int32, email: String?, terminal: String?,
-                        conversation: String? = nil, logged: String? = nil) throws -> RunInfo {
+                        conversation: String? = nil, logged: String? = nil,
+                        protocolVersion: Int? = RunInfo.currentProtocolVersion) throws -> RunInfo {
         let info = RunInfo(pid: pid, child: pid + 1, email: email, cwd: "/w", hcTerminalId: terminal,
-                           startedAt: Date(), conversation: conversation)
+                           startedAt: Date(), conversation: conversation, protocolVersion: protocolVersion)
         try Sessions.write(info)
         sb.processes.set(pid, .alive, started: Date().addingTimeInterval(-60))
         sb.processes.set(pid + 1, .alive)
