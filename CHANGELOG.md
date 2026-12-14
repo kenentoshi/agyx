@@ -3,6 +3,21 @@
 All notable changes to Agyx are documented here. The section for each released version is shown in the Sparkle
 update dialog and in the GitHub release. This project follows [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Fixed
+- Works with agy 1.5.30's unified session. While `~/.gemini/antigravity-unified-session` exists, agy reads only
+  its `gemini`/`antigravity-unified` keychain item and ignored the account Agyx switched to. Switching now removes
+  the unified-session marker, keychain item and token files, so agy starts as the chosen account.
+- `agyx ls` and the menu bar show the account agy will really use, including "signed out" when the unified marker
+  is left without its credential.
+- `agyx start` puts the chosen account back before starting agy when agy has no usable sign-in (for example a
+  leftover unified marker), instead of dropping into agy's sign-in page; failures only print a warning.
+- The menu bar app notices the unified marker and its keychain item, and with "keep chosen account" on restores the
+  chosen account when the marker is left without a credential.
+- `agyx import` refuses a unified-session sign-in, which agyx cannot refresh, and points to
+  `agyx add --hint EMAIL` instead.
+
 ## [0.1.1] - 2026-12-09
 
 ### Fixed

@@ -49,18 +49,34 @@ public struct OAuthToken: Codable, Sendable {
     }
 }
 
-/// The JSON agy keeps in its keychain item (service "gemini", account "antigravity").
+/// The JSON agy keeps in its keychain item: service "gemini", account "antigravity"
+/// (standard slot), or account "antigravity-unified" (agy 1.5.30+ unified session).
 public struct AgySlot: Codable, Sendable {
     public var token: OAuthToken
     public var authMethod: String?
     public var idTokenEmail: String?
     public var writerID: String?
+    /// Set (true) by agy 1.5.30+ in the unified-session slot; nil in the standard slot.
+    public var unified: Bool?
+    public var userTier: String?
 
     enum CodingKeys: String, CodingKey {
         case token
         case authMethod = "auth_method"
         case idTokenEmail = "id_token_email"
         case writerID = "writer_id"
+        case unified
+        case userTier = "user_tier"
+    }
+
+    public init(token: OAuthToken, authMethod: String?, idTokenEmail: String?, writerID: String?,
+                unified: Bool? = nil, userTier: String? = nil) {
+        self.token = token
+        self.authMethod = authMethod
+        self.idTokenEmail = idTokenEmail
+        self.writerID = writerID
+        self.unified = unified
+        self.userTier = userTier
     }
 }
 

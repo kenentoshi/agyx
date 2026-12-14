@@ -91,6 +91,10 @@ enum Supervisor {
         return out
     }
 
+    static func warn(_ msg: String) {
+        FileHandle.standardError.write(Data("agyx: \(msg)\n".utf8))
+    }
+
     static func run(agyArgs initial: [String]) async -> Never {
         let bin: String
         do { bin = try Agy.path() } catch { fail("\(error)") }
@@ -129,6 +133,25 @@ enum Supervisor {
             }
         }
         usr1.resume()
+
+        // agy 1.5.30+ asks to sign in when its slot is empty, e.g. under a leftover
+        // unified-session marker; put the chosen account back first. Never blocks the
+        // start (offline, expired sign-in): agy then shows its own sign-in.
+        do {
+            switch try await Store.ensureSlotReadyForLaunch() {
+            case .none:
+                break
+            case .switchedToPin(let e):
+                warn("agy had no usable sign-in; switched it to \(e)")
+            case .restoredStandardSlot(let e, let pinError):
+                if let pinError { warn("switching to the chosen account failed: \(pinError)") }
+                warn("removed agy's dangling unified-session marker; agy starts as \(e ?? "its saved account")")
+            case .unresolved:
+                break  // Nothing chosen to switch to; agy shows its own sign-in.
+            }
+        } catch {
+            warn("could not prepare agy's sign-in: \(error)")
+        }
 
         var args = initial
         var env = ProcessInfo.processInfo.environment

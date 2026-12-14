@@ -35,7 +35,7 @@ public enum OAuth {
         let attrs = try FileManager.default.attributesOfItem(atPath: bin.path)
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         let mtime = Int64((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
-        if let v = try? Keychain.get(service: Store.service, account: clientCacheAccount),
+        if let v = try? Store.keychain.get(service: Store.service, account: clientCacheAccount),
            let c = try? JSONDecoder().decode(Client.self, from: Data(v.utf8)),
            c.binSize == size, c.binMtime == mtime, !c.clientID.isEmpty {
             return c
@@ -44,7 +44,7 @@ public enum OAuth {
         for s in secrets where try await pairs(id: id, secret: s) {
             let c = Client(clientID: id, clientSecret: s, binSize: size, binMtime: mtime)
             if let data = try? JSONEncoder().encode(c) {
-                try? Keychain.set(service: Store.service, account: clientCacheAccount, value: String(decoding: data, as: UTF8.self))
+                try? Store.keychain.set(service: Store.service, account: clientCacheAccount, value: String(decoding: data, as: UTF8.self))
             }
             return c
         }

@@ -12,6 +12,26 @@ public enum AgyxError: Error, CustomStringConvertible, LocalizedError {
     public var errorDescription: String? { description }
 }
 
+/// Where Store keeps secrets. The system keychain in the app and CLI; tests swap in
+/// an in-memory store so they never touch the real keychain.
+public protocol SecretStore: Sendable {
+    /// Throws `AgyxError.notFound` when the item does not exist.
+    func get(service: String, account: String) throws -> String
+    func set(service: String, account: String, value: String) throws
+    /// A missing item is not an error.
+    func delete(service: String, account: String) throws
+    func stamps(service: String, account: String) -> Keychain.Stamps?
+}
+
+/// The macOS login keychain, through `security`.
+public struct SystemKeychain: SecretStore {
+    public init() {}
+    public func get(service: String, account: String) throws -> String { try Keychain.get(service: service, account: account) }
+    public func set(service: String, account: String, value: String) throws { try Keychain.set(service: service, account: account, value: value) }
+    public func delete(service: String, account: String) throws { try Keychain.delete(service: service, account: account) }
+    public func stamps(service: String, account: String) -> Keychain.Stamps? { Keychain.stamps(service: service, account: account) }
+}
+
 /// Keychain access through /usr/bin/security, the same way agy (go-keyring) does it.
 /// Items created this way trust the `security` tool, so neither agy nor this app
 /// ever triggers a keychain permission prompt, whatever the app's signature.
@@ -101,6 +121,11 @@ public enum Keychain {
         public var created: String?
         /// Modification time: changes on every write (token refreshes included).
         public var modified: String?
+
+        public init(created: String? = nil, modified: String? = nil) {
+            self.created = created
+            self.modified = modified
+        }
     }
 
     /// The item's creation and modification times, read without touching the secret.

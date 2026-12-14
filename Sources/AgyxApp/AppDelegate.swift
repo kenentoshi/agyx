@@ -14,7 +14,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var profiles: [String: API.Profile] = [:]
     private var avatars: [String: NSImage] = [:]
     private var slotEmail: String?
-    private var slotStamp: Keychain.Stamps?
+    private var slotStamp: Store.SlotStamps?
+    /// Last unified-session account Agyx could not import, so it is logged once.
+    private var unifiedNotice: String?
     private var lastUpdated: Date?
     private var loading = false
     private var busy: String?
@@ -95,50 +97,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Watches agy's keychain item.
+    /// Watches agy's keychain items and its unified-session marker (agy 1.5.30+).
     ///
-    /// - A new sign-in inside agy recreates the item (its creation time changes):
-    ///   an account Agyx does not know is imported and becomes the chosen one.
+    /// - A new sign-in inside agy recreates an item (its creation time changes) or
+    ///   sets the unified marker: an account Agyx does not know is imported and becomes
+    ///   the chosen one. Unified-session sign-ins cannot be imported (agyx cannot refresh
+    ///   them); they are logged with the `agyx add --hint` command instead.
     /// - A running agy session refreshing its token only rewrites the item: an unknown
     ///   account is imported (so its sign-in is captured) but the choice stays, and
     ///   the chosen account is put back so new sessions keep starting as it.
+    /// - A unified marker without its keychain item would make agy ask to sign in: the
+    ///   chosen account is put back, which also removes the marker.
     private func watchLoop() async {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(8))
             let stamp = await Task.detached { Store.slotStamps() }.value
             guard stamp != slotStamp else { continue }
-            let newSignIn = stamp?.created != nil && stamp?.created != slotStamp?.created
+            let newSignIn = stamp.isNewSignIn(since: slotStamp)
             slotStamp = stamp
             let email = await Task.detached { Store.slotEmail() }.value
             slotEmail = email
             reloadAccounts()
-            if let email, !accounts.contains(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame }) {
-                do {
-                    try Store.importSlot(alias: nil)
-                    reloadAccounts()
-                    NSLog("agyx: imported \(email) from agy (\(newSignIn ? "new sign-in" : "token refresh"))")
-                    Task { await refreshUsage() }
-                } catch {
-                    NSLog("agyx: importing \(email) failed: \(error)")
+            if let email, !isSaved(email) {
+                if stamp.unifiedSession {
+                    if unifiedNotice?.caseInsensitiveCompare(email) != .orderedSame {
+                        unifiedNotice = email
+                        NSLog("agyx: agy signed in as \(email) through its unified session, which agyx cannot import; run `agyx add --hint \(email)` to add it")
+                    }
+                } else {
+                    do {
+                        try Store.importSlot(alias: nil)
+                        reloadAccounts()
+                        NSLog("agyx: imported \(email) from agy (\(newSignIn ? "new sign-in" : "token refresh"))")
+                        Task { await refreshUsage() }
+                    } catch {
+                        NSLog("agyx: importing \(email) failed: \(error)")
+                    }
                 }
                 if newSignIn {
-                    try? Store.setPinned(email)
+                    if isSaved(email) { try? Store.setPinned(email) }
                     render()
                     continue
                 }
             }
-            if keepPinned, let pin = Store.pinned(), let email,
-               email.caseInsensitiveCompare(pin) != .orderedSame,
-               accounts.contains(where: { $0.email == pin }) {
-                if newSignIn {
+            if keepPinned, let pin = Store.pinned(), isSaved(pin) {
+                let dangling = stamp.unifiedSession && email == nil
+                let drifted = email.map { $0.caseInsensitiveCompare(pin) != .orderedSame } ?? false
+                if drifted, newSignIn, let email {
                     // Signed in again on purpose with another saved account: follow it.
                     try? Store.setPinned(email)
-                } else {
+                } else if dangling || drifted {
                     do {
                         try await Store.switchTo(email: pin)
                         slotEmail = pin
                         slotStamp = await Task.detached { Store.slotStamps() }.value
-                        NSLog("agyx: agy's credential changed to \(email); restored \(pin)")
+                        NSLog(dangling
+                              ? "agyx: agy's unified-session marker had no credential; restored \(pin)"
+                              : "agyx: agy's credential changed to \(email ?? "?"); restored \(pin)")
                     } catch {
                         NSLog("agyx: restoring \(pin) failed: \(error)")
                     }
@@ -146,6 +161,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             render()
         }
+    }
+
+    private func isSaved(_ email: String) -> Bool {
+        accounts.contains { $0.email.caseInsensitiveCompare(email) == .orderedSame }
     }
 
     // MARK: data
