@@ -21,6 +21,8 @@ update dialog and in the GitHub release. This project follows [Semantic Versioni
   switch: restart it once with this agyx first.
 - `agyx restart` (from inside or outside) does nothing at all for a session whose supervisor start time cannot be
   read, as its pid could have been reused unnoticed, or whose agy is no longer running; `agyx ps` still lists it.
+  From inside, an `AGYX_SUPERVISOR` whose pid now belongs to a newer process is refused the same way instead of
+  switching only the account.
 - A session takes one restart at a time: while one is requested or under way (until the new agy has started),
   further `agyx restart` requests for it fail instead of replacing it, and a request for an agy that has already
   exited is dropped instead of being carried out when the next one exits.

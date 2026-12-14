@@ -404,4 +404,57 @@ struct ExternalRestartR3Tests {
             }
         }
     }
+
+    // MARK: 5. AGYX_SUPERVISOR whose pid was reused
+
+    /// From inside, AGYX_SUPERVISOR names supervisor 500 (record written an hour ago,
+    /// agy 501 running). Gone (no record, or its process exited): no supervisor, only
+    /// the account is switched. Its pid reused by a process started after the record:
+    /// refused before anything is done, by account and by `best`, and when asking which
+    /// other account; never downgraded to switching the account alone.
+    @Test func ownSupervisorWhosePidWasReusedIsRefusedNotSwitchedOnly() async throws {
+        enum Supervisor: CaseIterable { case recordMissing, exited, pidReused }
+        var checked = 0
+        for s in Supervisor.allCases {
+            for selector in Self.selectors {
+                try await Sandbox.run { sb in
+                    let note = "\(s) \(selector)"
+                    try X.accountsSaved(sb, Self.ea, Self.eb)
+                    try Sessions.write(RunInfo(pid: 500, child: 501, email: Self.ea, cwd: "/w", hcTerminalId: "t1",
+                                               protocolVersion: RunInfo.currentProtocolVersion))
+                    let written = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
+                    try FileManager.default.setAttributes([.modificationDate: written], ofItemAtPath: Sessions.infoURL(500).path)
+                    sb.processes.set(501, .alive)
+                    switch s {
+                    case .recordMissing: try FileManager.default.removeItem(at: Sessions.infoURL(500))
+                    case .exited: sb.processes.set(500, .gone)
+                    case .pidReused: sb.processes.set(500, .alive, started: Date())
+                    }
+                    #expect(Store.slotEmail() == Self.ea, "\(note)")
+
+                    if s == .pidReused {
+                        let text = await Self.refusedOutright(sb, .inside, selector)
+                        #expect(text.contains("pid 500 is no longer the session in terminal t1 (pid 500): it ended and its pid was reused"),
+                                "\(note): \(text)")
+                        #expect(Store.slotEmail() == Self.ea, "\(note)")
+                        let e = #expect(throws: AgyxError.self, "\(note)") {
+                            try Restart.ambiguousOther(try Restart.Options.parse(["next"]), environment: Caller.inside.environment)
+                        }
+                        #expect(e?.description.contains("its pid was reused") == true, "\(note): \(e?.description ?? "")")
+                        #expect(Self.exists(Sessions.infoURL(500)) && Sessions.list().isEmpty, "\(note)")
+                    } else {
+                        let asked = CallCounter()
+                        let out = try await Restart.perform(try Restart.Options.parse(Caller.inside.args(selector)),
+                                                            environment: Caller.inside.environment, usage: Self.usage(asked))
+                        #expect(asked.count == (selector == "best" ? 1 : 0), "\(note)")
+                        #expect(out.status == .switchedOnly && out.email == Self.eb && out.pid == nil, "\(note)")
+                        #expect(out.conversationId == ID.caller && Store.slotEmail() == Self.eb, "\(note)")
+                        #expect(!Self.exists(Sessions.requestURL(500)) && sb.processes.sent.isEmpty, "\(note)")
+                    }
+                    checked += 1
+                }
+            }
+        }
+        #expect(checked == 6)
+    }
 }

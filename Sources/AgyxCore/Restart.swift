@@ -176,7 +176,7 @@ public enum Restart {
             conversation = ConversationResolver.resolve(found)
             current = found.email
         } else {
-            let own = ownSession(environment)
+            let own = try ownSession(environment)
             info = own.info
             conversation = own.conversation
             current = own.current
@@ -218,10 +218,18 @@ public enum Restart {
     }
 
     /// The session this command runs in, from agy's environment: its supervisor's
-    /// record (nil outside `agyx start`), its conversation, and the account it runs as
-    /// (agy's slot when no record names one).
-    static func ownSession(_ environment: [String: String]) -> (info: RunInfo?, conversation: String?, current: String?) {
-        let info = environment[Sessions.supervisorEnvKey].flatMap { Int32($0) }.flatMap { Sessions.liveInfo(pid: $0) }
+    /// record (nil outside `agyx start` or once that supervisor is gone), its
+    /// conversation, and the account it runs as (agy's slot when no record names one).
+    /// Throws, before anything is done, when the supervisor's pid was reused.
+    static func ownSession(_ environment: [String: String]) throws -> (info: RunInfo?, conversation: String?, current: String?) {
+        var info: RunInfo?
+        if let pid = environment[Sessions.supervisorEnvKey].flatMap({ Int32($0) }) {
+            switch Sessions.state(ofRecord: pid) {
+            case .live(let found): info = found
+            case .reused(let stale): throw AgyxError.failed("\(Sessions.reused(pid, stale.label)); nothing was switched or restarted")
+            case .gone, .skipped: break
+            }
+        }
         let conversation = environment["ANTIGRAVITY_CONVERSATION_ID"].flatMap(nonEmpty)
         return (info, conversation, info?.email ?? Store.slotEmail())
     }
@@ -255,7 +263,7 @@ public enum Restart {
         guard o.target == nil, !o.json else { return nil }
         let accounts = try Store.accounts()
         guard AccountChoice.parse(o.selector, accounts: accounts) == .other else { return nil }
-        let current = ownSession(environment).current
+        let current = try ownSession(environment).current
         let others = otherAccounts(accounts, current: current)
         return others.count > 1 ? Ambiguity(current: current, others: others) : nil
     }

@@ -440,8 +440,10 @@ public enum Sessions {
         case live(RunInfo)
         /// The supervisor is gone (ESRCH): its files can go.
         case gone
-        /// Unreadable, not signallable, or the pid now belongs to a newer process:
-        /// not listed, but left alone.
+        /// The pid now belongs to a process that started after the record was last
+        /// written: the supervisor ended and its pid was reused. Not listed, left alone.
+        case reused(RunInfo)
+        /// Unreadable or not signallable: not listed, but left alone.
         case skipped
     }
 
@@ -460,7 +462,7 @@ public enum Sessions {
             // to restart it then.
             if let started = processes.startTime(of: pid), let written = recordWritten(pid),
                isNewer(started, than: written) {
-                return .skipped
+                return .reused(info)
             }
             return .live(info)
         }
@@ -497,7 +499,7 @@ public enum Sessions {
             switch state(ofRecord: pid) {
             case .live(let info): out.append(info)
             case .gone: removeRecord(pid)
-            case .skipped: break
+            case .reused, .skipped: break
             }
         }
         return out
